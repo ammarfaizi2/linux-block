@@ -1595,7 +1595,12 @@ static int clean_dirty_subvols(struct reloc_control *rc)
 			}
 			btrfs_put_root(root);
 		} else {
-			/* Orphan reloc tree, just clean it up */
+			/*
+			 * Orphan reloc tree, just clean it up. Take it off the
+			 * list first: btrfs_drop_snapshot() drops the list's
+			 * reference, normally the last one.
+			 */
+			list_del_init(&root->reloc_dirty_list);
 			ret2 = btrfs_drop_snapshot(root, false, true);
 			if (ret2 < 0) {
 				btrfs_put_root(root);
