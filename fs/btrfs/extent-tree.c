@@ -6242,6 +6242,60 @@ static noinline int walk_up_tree(struct btrfs_trans_handle *trans,
 }
 
 /*
+ * Dropping a relocation tree joins the running transaction instead of
+ * starting one with a reservation (see the comment at btrfs_join_transaction()
+ * in btrfs_drop_snapshot()), so nothing makes the drop wait for the delayed
+ * refs it queues to be backed by reserved space, and freeing a large
+ * relocation tree queues a great many of them quickly.
+ *
+ * Once the delayed refs reserve falls short by more than the global reserve
+ * holds, check whether a no-flush reservation of the shortfall would succeed:
+ * no other task waits for metadata space, and the shortfall fits into the free
+ * metadata space or the room it may overcommit into. If it would not, no space
+ * can be had right away, for example while a device is being shrunk below its
+ * allocated size and no chunk can be allocated. Running the backlog would then
+ * be left to the async reclaim worker, which spends the global reserve on it
+ * until __btrfs_free_extent() fails and the transaction is aborted. Tell the
+ * caller to commit instead, which runs the delayed refs queued so far and
+ * unpins the space the drop freed before it queues more.
+ *
+ * Only check, do not reserve: holding the whole shortfall would make other
+ * tasks flush and wait for space that the delayed refs do not use until they
+ * run.
+ */
+static bool reloc_drop_should_commit(struct btrfs_fs_info *fs_info)
+{
+	struct btrfs_block_rsv *rsv = &fs_info->delayed_refs_rsv;
+	struct btrfs_space_info *space_info = rsv->space_info;
+	u64 shortfall = 0;
+	bool fits;
+
+	if (!btrfs_check_space_for_delayed_refs(fs_info))
+		return false;
+
+	spin_lock(&rsv->lock);
+	if (rsv->size > rsv->reserved)
+		shortfall = rsv->size - rsv->reserved;
+	spin_unlock(&rsv->lock);
+	if (!shortfall)
+		return false;
+
+	spin_lock(&space_info->lock);
+	if (!list_empty(&space_info->tickets) ||
+	    !list_empty(&space_info->priority_tickets))
+		fits = false;
+	else if (btrfs_space_info_used(space_info, true) + shortfall <=
+		 space_info->total_bytes)
+		fits = true;
+	else
+		fits = btrfs_can_overcommit(space_info, shortfall,
+					    BTRFS_RESERVE_NO_FLUSH);
+	spin_unlock(&space_info->lock);
+
+	return !fits;
+}
+
+/*
  * drop a subvolume tree.
  *
  * this function traverses the tree freeing any blocks that only
@@ -6431,7 +6485,13 @@ int btrfs_drop_snapshot(struct btrfs_root *root, bool update_ref, bool for_reloc
 			if (!is_reloc_root)
 				btrfs_set_last_root_drop_gen(fs_info, trans->transid);
 
-			btrfs_end_transaction_throttle(trans);
+			if (for_reloc && reloc_drop_should_commit(fs_info)) {
+				ret = btrfs_commit_transaction(trans);
+				if (ret)
+					goto out_free;
+			} else {
+				btrfs_end_transaction_throttle(trans);
+			}
 			if (!for_reloc && btrfs_need_cleaner_sleep(fs_info)) {
 				btrfs_debug(fs_info,
 					    "drop snapshot early exit");
