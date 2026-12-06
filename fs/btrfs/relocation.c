@@ -1617,7 +1617,8 @@ static int clean_dirty_subvols(struct reloc_control *rc)
  * fs tree.
  */
 static noinline_for_stack int merge_reloc_root(struct reloc_control *rc,
-					       struct btrfs_root *root)
+					       struct btrfs_root *root,
+					       bool *at_boundary)
 {
 	struct btrfs_fs_info *fs_info = rc->extent_root->fs_info;
 	struct btrfs_key key;
@@ -1680,14 +1681,22 @@ static noinline_for_stack int merge_reloc_root(struct reloc_control *rc,
 	memset(&next_key, 0, sizeof(next_key));
 
 	while (1) {
+		/*
+		 * No transaction handle is held here and every earlier merge
+		 * step is complete, so a failure to get one leaves nothing
+		 * half done.
+		 */
 		ret = btrfs_block_rsv_refill(rc->block_rsv, min_reserved,
 					     BTRFS_RESERVE_FLUSH_LIMIT);
-		if (ret)
+		if (ret) {
+			*at_boundary = true;
 			goto out;
+		}
 		trans = btrfs_start_transaction(root, 0);
 		if (IS_ERR(trans)) {
 			ret = PTR_ERR(trans);
 			trans = NULL;
+			*at_boundary = true;
 			goto out;
 		}
 
@@ -1908,14 +1917,53 @@ again:
 	return err;
 }
 
-static noinline_for_stack int merge_reloc_roots(struct reloc_control *rc)
+/*
+ * Finish the reloc tree of @root like a fully merged one without merging the
+ * rest of it: write its root item with the current root node and refs 0 and
+ * queue it for clean_dirty_subvols(). Unlike only clearing root->reloc_root,
+ * this keeps the reloc root item on disk in step with the tree, so relocation
+ * recovery after a crash drops the tree instead of merging from a stale item.
+ */
+static int stop_reloc_root(struct reloc_control *rc, struct btrfs_root *root)
+{
+	struct btrfs_trans_handle *trans;
+	int ret;
+
+	trans = btrfs_join_transaction(root);
+	if (IS_ERR(trans))
+		return PTR_ERR(trans);
+	ret = insert_dirty_subvol(trans, rc, root);
+	if (unlikely(ret))
+		btrfs_abort_transaction(trans, ret);
+	btrfs_end_transaction(trans);
+	return ret;
+}
+
+/*
+ * Merge all reloc trees into their subvolumes.
+ *
+ * @may_stop: true when relocating a block group. On a regular device an error
+ *            between two merge steps then stops the merge: every reloc tree
+ *            not merged yet, including the partly merged one, is finished with
+ *            stop_reloc_root() and the error is returned without forcing the
+ *            filesystem read-only. Callers passing true must drop the queued
+ *            trees with clean_dirty_subvols() even when this returns an error;
+ *            relocation recovery at mount time does not.
+ */
+static noinline_for_stack int merge_reloc_roots(struct reloc_control *rc,
+						bool may_stop)
 {
 	struct btrfs_fs_info *fs_info = rc->extent_root->fs_info;
 	struct btrfs_root *root;
 	struct btrfs_root *reloc_root;
 	LIST_HEAD(reloc_roots);
 	bool found = false;
+	bool at_boundary = false;
+	int stop_ret = 0;
 	int ret = 0;
+
+	if (btrfs_is_zoned(fs_info))
+		may_stop = false;
 again:
 	root = rc->extent_root;
 
@@ -1957,7 +2005,33 @@ again:
 				btrfs_put_root(root);
 				goto out;
 			}
-			ret = merge_reloc_root(rc, root);
+			if (stop_ret) {
+				ret = stop_reloc_root(rc, root);
+			} else {
+				ret = merge_reloc_root(rc, root, &at_boundary);
+				if (ret && at_boundary && may_stop) {
+					/*
+					 * Out of space (e.g. while shrinking a
+					 * device below its allocated size) or
+					 * killed between two merge steps: stop
+					 * merging and fail the relocation.
+					 *
+					 * The parts merged so far point at the
+					 * relocated extents while the rest keeps
+					 * the originals, so extents shared
+					 * between them are no longer shared.
+					 * Relocation does not trace that for
+					 * qgroups. Mark them inconsistent before
+					 * the first stop, so the flag is in any
+					 * transaction that writes a stopped
+					 * tree.
+					 */
+					stop_ret = ret;
+					btrfs_qgroup_mark_inconsistent(fs_info,
+								       "relocation merge stopped");
+					ret = stop_reloc_root(rc, root);
+				}
+			}
 			if (ret) {
 				/*
 				 * Clear the reloc root since below we will call
@@ -2040,7 +2114,7 @@ out:
 	 *
 	 * The remaining nodes will be cleaned up by put_reloc_control().
 	 */
-	return ret;
+	return ret ? ret : stop_ret;
 }
 
 static void free_block_list(struct rb_root *blocks)
@@ -3818,7 +3892,7 @@ restart:
 	 */
 	err = prepare_to_merge(rc, err);
 
-	ret = merge_reloc_roots(rc);
+	ret = merge_reloc_roots(rc, true);
 	if (ret && !err)
 		err = ret;
 
@@ -5812,7 +5886,7 @@ int btrfs_recover_relocation(struct btrfs_fs_info *fs_info)
 		goto out_drop_reloc_refs;
 	release_recovered_fs_roots(&recovered_roots, false);
 
-	ret = merge_reloc_roots(rc);
+	ret = merge_reloc_roots(rc, false);
 	if (ret)
 		goto out_unset;
 

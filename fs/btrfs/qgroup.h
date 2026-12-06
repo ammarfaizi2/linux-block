@@ -340,6 +340,8 @@ enum btrfs_qgroup_mode {
 };
 
 enum btrfs_qgroup_mode btrfs_qgroup_mode(const struct btrfs_fs_info *fs_info);
+void btrfs_qgroup_mark_inconsistent(struct btrfs_fs_info *fs_info,
+				    const char *reason);
 bool btrfs_qgroup_enabled(const struct btrfs_fs_info *fs_info);
 bool btrfs_qgroup_full_accounting(const struct btrfs_fs_info *fs_info);
 int btrfs_quota_enable(struct btrfs_fs_info *fs_info,

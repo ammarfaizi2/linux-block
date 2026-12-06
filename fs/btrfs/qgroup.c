@@ -404,6 +404,18 @@ static void qgroup_mark_inconsistent(struct btrfs_fs_info *fs_info, const char *
 	}
 }
 
+/*
+ * Mark full qgroup accounting inconsistent from outside this file, for a
+ * change whose qgroup effect is not traced, so the user is told to rescan.
+ */
+void btrfs_qgroup_mark_inconsistent(struct btrfs_fs_info *fs_info,
+				    const char *reason)
+{
+	if (!btrfs_qgroup_full_accounting(fs_info))
+		return;
+	qgroup_mark_inconsistent(fs_info, "%s", reason);
+}
+
 static void qgroup_read_enable_gen(struct btrfs_fs_info *fs_info,
 				   struct extent_buffer *leaf, int slot,
 				   struct btrfs_qgroup_status_item *ptr)
