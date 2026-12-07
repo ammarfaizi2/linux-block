@@ -2920,6 +2920,8 @@ static int relocate_one_folio(struct reloc_control *rc,
 	u64 folio_start;
 	u64 folio_end;
 	u64 cur;
+	/* Metadata reserved for the next range while the folio was unlocked. */
+	u32 reserved_len = 0;
 	int ret;
 	const bool use_rst = btrfs_need_stripe_tree_update(fs_info, rc->block_group->flags);
 
@@ -2943,8 +2945,10 @@ again:
 		folio = __filemap_get_folio(inode->i_mapping, index,
 					    FGP_LOCK | FGP_ACCESSED | FGP_CREAT,
 					    mask);
-		if (IS_ERR(folio))
-			return PTR_ERR(folio);
+		if (IS_ERR(folio)) {
+			ret = PTR_ERR(folio);
+			goto release_reserved;
+		}
 	}
 
 	if (folio_test_readahead(folio) && !use_rst)
@@ -2974,6 +2978,14 @@ again:
 	if (ret < 0)
 		goto release_folio;
 
+	/*
+	 * The folio may be under writeback, e.g. after it was unlocked for
+	 * the flushing reservation below. Wait for it before dirtying more of
+	 * the folio, as the other paths that dirty a locked folio do
+	 * (page_mkwrite, btrfs_truncate_block(), defrag).
+	 */
+	folio_wait_writeback(folio);
+
 	folio_start = folio_pos(folio);
 	folio_end = folio_start + folio_size(folio) - 1;
 
@@ -2991,12 +3003,41 @@ again:
 		u64 clamped_end = min(folio_end, extent_end);
 		u32 clamped_len = clamped_end + 1 - clamped_start;
 
-		/* Reserve metadata for this range */
-		ret = btrfs_delalloc_reserve_metadata(BTRFS_I(inode),
-						      clamped_len, clamped_len,
-						      false);
-		if (ret)
-			goto release_folio;
+		/*
+		 * Reserve metadata for this range. Do not flush while holding
+		 * the folio lock: flushing delalloc writes back this inode and
+		 * waits for the folio we hold, while the reservation waits for
+		 * that flush. If the space is not available right away, drop
+		 * the folio, reserve with flushing and start over.
+		 */
+		if (reserved_len == clamped_len) {
+			reserved_len = 0;
+		} else {
+			if (reserved_len) {
+				btrfs_delalloc_release_metadata(BTRFS_I(inode),
+								reserved_len, true);
+				btrfs_delalloc_release_extents(BTRFS_I(inode),
+							       reserved_len);
+				reserved_len = 0;
+			}
+			ret = btrfs_delalloc_reserve_metadata(BTRFS_I(inode),
+							      clamped_len,
+							      clamped_len, true);
+			if (ret == -ENOSPC) {
+				folio_unlock(folio);
+				folio_put(folio);
+				ret = btrfs_delalloc_reserve_metadata(BTRFS_I(inode),
+								      clamped_len,
+								      clamped_len,
+								      false);
+				if (ret)
+					return ret;
+				reserved_len = clamped_len;
+				goto again;
+			}
+			if (ret)
+				goto release_folio;
+		}
 
 		/* Mark the range delalloc and dirty for later writeback */
 		btrfs_lock_extent(&BTRFS_I(inode)->io_tree, clamped_start,
@@ -3049,6 +3090,10 @@ again:
 	}
 	folio_unlock(folio);
 	folio_put(folio);
+	if (reserved_len) {
+		btrfs_delalloc_release_metadata(BTRFS_I(inode), reserved_len, true);
+		btrfs_delalloc_release_extents(BTRFS_I(inode), reserved_len);
+	}
 
 	balance_dirty_pages_ratelimited(inode->i_mapping);
 	btrfs_throttle(fs_info);
@@ -3060,6 +3105,11 @@ again:
 release_folio:
 	folio_unlock(folio);
 	folio_put(folio);
+release_reserved:
+	if (reserved_len) {
+		btrfs_delalloc_release_metadata(BTRFS_I(inode), reserved_len, true);
+		btrfs_delalloc_release_extents(BTRFS_I(inode), reserved_len);
+	}
 	return ret;
 }
 
