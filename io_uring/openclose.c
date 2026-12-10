@@ -129,6 +129,7 @@ int io_openat2(struct io_kiocb *req, unsigned int issue_flags)
 	struct open_flags op;
 	struct file *file;
 	bool resolve_nonblock, nonblock_set;
+	bool regular_forced = false;
 	bool fixed = !!open->file_slot;
 	CLASS(filename_complete_delayed, name)(&open->filename);
 	int ret;
@@ -142,6 +143,16 @@ int io_openat2(struct io_kiocb *req, unsigned int issue_flags)
 		WARN_ON_ONCE(io_openat_force_async(open));
 		op.lookup_flags |= LOOKUP_CACHED;
 		op.open_flag |= O_NONBLOCK;
+		/*
+		 * O_NONBLOCK changes what opening a FIFO or a device does.
+		 * If it wasn't asked for, only let a regular file be opened
+		 * here and leave anything else to io-wq, which can block.
+		 */
+		if (!nonblock_set &&
+		    !(op.open_flag & (O_PATH | O_DIRECTORY | __O_REGULAR))) {
+			op.open_flag |= __O_REGULAR;
+			regular_forced = true;
+		}
 	}
 
 	if (!fixed) {
@@ -162,8 +173,9 @@ int io_openat2(struct io_kiocb *req, unsigned int issue_flags)
 
 		ret = PTR_ERR(file);
 		/* only retry if RESOLVE_CACHED wasn't already set by application */
-		if (ret == -EAGAIN && !resolve_nonblock &&
-		    (issue_flags & IO_URING_F_NONBLOCK)) {
+		if ((ret == -EAGAIN && !resolve_nonblock &&
+		     (issue_flags & IO_URING_F_NONBLOCK)) ||
+		    (ret == -EFTYPE && regular_forced)) {
 			ret = putname_to_delayed(&open->filename,
 						 no_free_ptr(name));
 			if (likely(!ret))
