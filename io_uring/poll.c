@@ -229,7 +229,12 @@ static void __io_poll_execute(struct io_kiocb *req, int mask, unsigned tw_flags)
 
 	trace_io_uring_task_add(req, mask);
 
-	if (!(req->flags & REQ_F_POLL_NO_LAZY))
+	/*
+	 * A lazy wake up counts one CQE for each task_work item. A multishot
+	 * request posts as many as it finds, and wake ups that come in while
+	 * the item is queued don't add another one.
+	 */
+	if (!(req->flags & (REQ_F_POLL_NO_LAZY | REQ_F_APOLL_MULTISHOT)))
 		flags |= IOU_F_TWQ_LAZY_WAKE;
 	__io_req_task_work_add(req, flags);
 }
