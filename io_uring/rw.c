@@ -990,6 +990,12 @@ static int __io_read(struct io_kiocb *req, struct io_br_sel *sel,
 			break;
 		io->bytes_done += ret;
 		iov_iter_save_state(&io->iter, &io->iter_state);
+		/*
+		 * These bytes are reported even if the retry fails, and a
+		 * failed retry doesn't get to kiocb_done().
+		 */
+		if (ret > 0 && (req->flags & REQ_F_CUR_POS))
+			req->file->f_pos = kiocb->ki_pos;
 
 		/* if we can retry, do so with the callbacks armed */
 		if (!io_rw_should_retry(req)) {
