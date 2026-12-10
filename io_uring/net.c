@@ -1384,7 +1384,9 @@ int io_recvzc(struct io_kiocb *req, unsigned int issue_flags)
 		if (ret == IOU_REQUEUE)
 			return IOU_REQUEUE;
 
-		req_set_fail(req);
+		/* zero is a clean end of stream, not a failure */
+		if (ret < 0)
+			req_set_fail(req);
 		io_req_set_res(req, ret, 0);
 		return IOU_COMPLETE;
 	}
