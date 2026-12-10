@@ -157,6 +157,8 @@ struct io_uring_task {
 	struct wait_queue_head		wait;
 	atomic_t			in_cancel;
 	atomic_t			inflight_tracked;
+	/* SEND_ZC notifications this task allocated that are still pending */
+	atomic_t			nr_notifs;
 	struct percpu_counter		inflight;
 
 	/* drains ->task_list once the task can no longer run task_work */
