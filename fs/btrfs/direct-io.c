@@ -1092,6 +1092,7 @@ static int check_direct_read(struct btrfs_fs_info *fs_info,
 ssize_t btrfs_direct_read(struct kiocb *iocb, struct iov_iter *to)
 {
 	struct inode *inode = file_inode(iocb->ki_filp);
+	unsigned int ilock_flags = BTRFS_ILOCK_SHARED;
 	size_t prev_left = 0;
 	ssize_t read = 0;
 	ssize_t ret;
@@ -1102,7 +1103,12 @@ ssize_t btrfs_direct_read(struct kiocb *iocb, struct iov_iter *to)
 	if (check_direct_read(inode_to_fs_info(inode), to, iocb->ki_pos))
 		return 0;
 
-	btrfs_inode_lock(BTRFS_I(inode), BTRFS_ILOCK_SHARED);
+	if (iocb->ki_flags & IOCB_NOWAIT)
+		ilock_flags |= BTRFS_ILOCK_TRY;
+
+	ret = btrfs_inode_lock(BTRFS_I(inode), ilock_flags);
+	if (ret < 0)
+		return ret;
 again:
 	/*
 	 * This is similar to what we do for direct IO writes, see the comment
