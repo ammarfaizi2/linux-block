@@ -100,6 +100,12 @@ static int io_link_skb(struct sk_buff *skb, struct ubuf_info *uarg)
 	if (unlikely(notif->ctx != prev_notif->ctx ||
 		     notif->tctx != prev_notif->tctx))
 		return -EEXIST;
+	/*
+	 * Only the notification that owns the skb is told whether the skb
+	 * was copied, so one that reports usage can't share an skb.
+	 */
+	if (unlikely(nd->zc_report || prev_nd->zc_report))
+		return -EEXIST;
 
 	nd->head = prev_nd->head;
 	nd->next = prev_nd->next;
