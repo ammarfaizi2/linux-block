@@ -1325,7 +1325,8 @@ static void io_wq_cancel_running_work(struct io_wq *wq,
 }
 
 enum io_wq_cancel io_wq_cancel_cb(struct io_wq *wq, work_cancel_fn *cancel,
-				  void *data, bool cancel_all)
+				  void *data, bool cancel_all,
+				  int *nr_pending)
 {
 	struct io_cb_cancel_data match = {
 		.fn		= cancel,
@@ -1347,6 +1348,8 @@ enum io_wq_cancel io_wq_cancel_cb(struct io_wq *wq, work_cancel_fn *cancel,
 	 * we'll find a work item regardless of state.
 	 */
 	io_wq_cancel_pending_work(wq, &match);
+	if (nr_pending)
+		*nr_pending = match.nr_pending;
 	if (match.nr_pending && !match.cancel_all)
 		return IO_WQ_CANCEL_OK;
 
