@@ -436,8 +436,10 @@ int io_cancel_remove(struct io_ring_ctx *ctx, struct io_cancel_data *cd,
 	hlist_for_each_entry_safe(req, tmp, list, hash_node) {
 		if (!io_cancel_req_match(req, cd))
 			continue;
-		if (cancel(req))
-			nr++;
+		/* it is being completed, another one may still be waiting */
+		if (!cancel(req))
+			continue;
+		nr++;
 		if (!(cd->flags & IORING_ASYNC_CANCEL_ALL))
 			break;
 	}
