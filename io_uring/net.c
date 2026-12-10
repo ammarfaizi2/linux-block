@@ -1288,9 +1288,23 @@ retry_multishot:
 	if (ret < min_ret) {
 		if (ret == -EAGAIN && force_nonblock) {
 			io_kbuf_recycle(req, sel.buf_list, issue_flags);
-			return IOU_RETRY;
+			/*
+			 * A bundle that came back for more already holds data,
+			 * in buffers that are committed. Post it rather than
+			 * wait, more data may never arrive. Not if a buffer is
+			 * still attached, that one can't be handed back.
+			 */
+			if (!(sr->flags & IORING_RECV_RETRY) ||
+			    (req->flags & (REQ_F_BUFFER_RING | REQ_F_BUFFER_SELECTED)))
+				return IOU_RETRY;
+			mshot_finished = false;
+			consumed = 0;
+			sel.val = sr->done_io;
+			goto finish;
 		}
+		/* likewise, a bundle that came back for more doesn't wait */
 		if (ret > 0 && io_net_retry(sock, flags) &&
+		    !(sr->flags & IORING_RECV_RETRY) &&
 		    io_net_kbuf_can_retry(req, sel.buf_list, kmsg)) {
 			sr->len -= ret;
 			sr->buf += ret;
@@ -1325,6 +1339,7 @@ out_free:
 		io_kbuf_recycle(req, sel.buf_list, issue_flags);
 
 	sel.val = ret;
+finish:
 	if (!io_recv_finish(req, kmsg, &sel, mshot_finished, issue_flags, consumed))
 		goto retry_multishot;
 
