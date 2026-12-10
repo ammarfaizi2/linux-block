@@ -12,9 +12,15 @@
 #define req_ref_zero_or_close_to_overflow(req)	\
 	((unsigned int) atomic_read(&(req->refs)) + 127u <= 127u)
 
+/*
+ * For a linked timeout that fires and looks at the request it guards. If io-wq
+ * dropped the last reference with the completion still pending, io_free_req()
+ * has taken REQ_F_REFCOUNT away and the timeout is only disarmed once task
+ * work completes the request. ->refs is zero by then, which is all that counts
+ * here, so the flag isn't checked.
+ */
 static inline bool req_ref_inc_not_zero(struct io_kiocb *req)
 {
-	WARN_ON_ONCE(!(req->flags & REQ_F_REFCOUNT));
 	return atomic_inc_not_zero(&req->refs);
 }
 
