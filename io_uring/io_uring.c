@@ -1277,8 +1277,16 @@ void __io_submit_flush_completions(struct io_ring_ctx *ctx)
 		 * will go through the io-wq retry machinery and post one
 		 * later.
 		 */
-		if (!(req->flags & (REQ_F_CQE_SKIP | REQ_F_REISSUE)) &&
-		    unlikely(!io_fill_cqe_req(ctx, req))) {
+		if (req->flags & (REQ_F_CQE_SKIP | REQ_F_REISSUE)) {
+			/*
+			 * The extra data is cleared as the CQE is posted. If
+			 * there is none, clear it here, or the next user of
+			 * the request posts it.
+			 */
+			memset(&req->big_cqe, 0, sizeof(req->big_cqe));
+			continue;
+		}
+		if (unlikely(!io_fill_cqe_req(ctx, req))) {
 			if (ctx->int_flags & IO_RING_F_LOCKLESS_CQ)
 				io_cqe_overflow(ctx, &req->cqe, &req->big_cqe);
 			else
