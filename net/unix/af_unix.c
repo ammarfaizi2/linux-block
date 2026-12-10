@@ -1861,8 +1861,13 @@ static int unix_accept(struct socket *sock, struct socket *newsock,
 	skb = skb_recv_datagram(sk, (arg->flags & O_NONBLOCK) ? MSG_DONTWAIT : 0,
 				&arg->err);
 	if (!skb) {
-		/* This means receive shutdown. */
-		if (arg->err == 0)
+		/* This means receive shutdown. A non-blocking accept doesn't
+		 * get as far as the check for it, and poll() reports a
+		 * listener that was shut down as readable.
+		 */
+		if (arg->err == 0 ||
+		    (arg->err == -EAGAIN &&
+		     (READ_ONCE(sk->sk_shutdown) & RCV_SHUTDOWN)))
 			arg->err = -EINVAL;
 		goto out;
 	}
