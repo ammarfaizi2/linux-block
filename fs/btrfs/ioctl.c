@@ -4594,15 +4594,10 @@ static void btrfs_uring_read_finished(struct io_tw_req tw_req, io_tw_token_t tw)
 	struct io_uring_cmd *cmd = io_uring_cmd_from_tw(tw_req);
 	struct io_btrfs_cmd *bc = io_uring_cmd_to_pdu(cmd, struct io_btrfs_cmd);
 	struct btrfs_uring_priv *priv = bc->priv;
-	struct btrfs_inode *inode = BTRFS_I(file_inode(priv->iocb.ki_filp));
-	struct extent_io_tree *io_tree = &inode->io_tree;
 	pgoff_t index;
 	u64 cur;
 	size_t page_offset;
 	ssize_t ret;
-
-	/* The inode lock has already been acquired in btrfs_encoded_read(). */
-	btrfs_lockdep_inode_acquire(inode, i_rwsem);
 
 	if (priv->err) {
 		ret = priv->err;
@@ -4633,9 +4628,6 @@ static void btrfs_uring_read_finished(struct io_tw_req tw_req, io_tw_token_t tw)
 	ret = priv->count;
 
 out:
-	btrfs_unlock_extent(io_tree, priv->start, priv->lockend, &priv->cached_state);
-	btrfs_inode_unlock(inode, BTRFS_ILOCK_SHARED);
-
 	io_uring_cmd_done(cmd, ret, IO_URING_CMD_TASK_WORK_ISSUE_FLAGS);
 	add_rchar(current, ret);
 
@@ -4652,9 +4644,24 @@ void btrfs_uring_read_extent_endio(void *ctx, int err)
 {
 	struct btrfs_uring_priv *priv = ctx;
 	struct io_btrfs_cmd *bc = io_uring_cmd_to_pdu(priv->cmd, struct io_btrfs_cmd);
+	struct btrfs_inode *inode = BTRFS_I(file_inode(priv->iocb.ki_filp));
 
 	priv->err = err;
 	bc->priv = priv;
+
+	/*
+	 * The data is in our own pages now, so drop the locks here, as the
+	 * ioctl does before it copies to user space. The copy is done by task
+	 * work of the submitter, which may run much later or not before the
+	 * submitter itself blocks on one of these locks.
+	 *
+	 * The inode lock was taken in btrfs_encoded_read(), possibly by
+	 * another task, tell lockdep that we own it.
+	 */
+	btrfs_lockdep_inode_acquire(inode, i_rwsem);
+	btrfs_unlock_extent(&inode->io_tree, priv->start, priv->lockend,
+			    &priv->cached_state);
+	btrfs_inode_unlock(inode, BTRFS_ILOCK_SHARED);
 
 	io_uring_cmd_complete_in_task(priv->cmd, btrfs_uring_read_finished);
 }
@@ -4701,24 +4708,26 @@ static int btrfs_uring_read_extent(struct kiocb *iocb, struct iov_iter *iter,
 	priv->lockend = lockend;
 	priv->err = 0;
 
-	ret = btrfs_encoded_read_regular_fill_pages(inode, disk_bytenr,
-						    disk_io_size, pages, priv);
-	if (ret && ret != -EIOCBQUEUED)
-		goto out_fail;
-
 	/*
-	 * If we return -EIOCBQUEUED, we're deferring the cleanup to
-	 * btrfs_uring_read_finished(), which will handle unlocking the extent
-	 * and inode and freeing the allocations.
-	 */
-
-	/*
-	 * We're returning to userspace with the inode lock held, and that's
-	 * okay - it'll get unlocked in a worker thread.  Call
-	 * btrfs_lockdep_inode_release() to avoid confusing lockdep.
+	 * Once the read is submitted, the extent and the inode are unlocked by
+	 * btrfs_uring_read_extent_endio(), which can run in another task or
+	 * right here, before we return. Hand the inode lock over as far as
+	 * lockdep is concerned.
 	 */
 	btrfs_lockdep_inode_release(inode, i_rwsem);
 
+	ret = btrfs_encoded_read_regular_fill_pages(inode, disk_bytenr,
+						    disk_io_size, pages, priv);
+	if (ret && ret != -EIOCBQUEUED) {
+		/* Nothing was submitted, the caller unlocks. */
+		btrfs_lockdep_inode_acquire(inode, i_rwsem);
+		goto out_fail;
+	}
+
+	/*
+	 * If we return -EIOCBQUEUED, btrfs_uring_read_finished() copies the
+	 * data to user space and frees the allocations.
+	 */
 	return -EIOCBQUEUED;
 
 out_fail:
