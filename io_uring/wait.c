@@ -260,7 +260,7 @@ int io_cqring_wait(struct io_ring_ctx *ctx, int min_events, u32 flags,
 			iowq.timeout = timens_ktime_to_host(ctx->clockid,
 							    iowq.timeout);
 		else
-			iowq.timeout = ktime_add(iowq.timeout, start_time);
+			iowq.timeout = ktime_add_safe(iowq.timeout, start_time);
 	}
 
 	if (ext_arg->sig) {
