@@ -85,12 +85,15 @@ static inline bool io_is_timeout_noseq(struct io_kiocb *req)
 	return !timeout->off || data->flags & IORING_TIMEOUT_MULTISHOT;
 }
 
+/*
+ * If this drops the last reference, the completion may still be pending, see
+ * io_req_task_complete(). io_free_req() posts it then, and the free path goes
+ * on with the link after that, so leave the link alone here.
+ */
 static inline void io_put_req(struct io_kiocb *req)
 {
-	if (req_ref_put_and_test(req)) {
-		io_queue_next(req);
+	if (req_ref_put_and_test(req))
 		io_free_req(req);
-	}
 }
 
 static inline bool io_timeout_finish(struct io_timeout *timeout,
