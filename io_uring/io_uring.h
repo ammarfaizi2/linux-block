@@ -295,9 +295,13 @@ static inline bool io_get_cqe_overflow(struct io_ring_ctx *ctx,
 	ctx->cqe_cached++;
 	if (ctx->flags & IORING_SETUP_CQE32) {
 		ctx->cqe_cached++;
-	} else if (cqe32 && ctx->flags & IORING_SETUP_CQE_MIXED) {
-		ctx->cqe_cached++;
-		ctx->cached_cq_tail++;
+	} else if (ctx->flags & IORING_SETUP_CQE_MIXED) {
+		/* the tail counts entries there, see io_timeout_seq() */
+		ctx->cq_mixed_posted++;
+		if (cqe32) {
+			ctx->cqe_cached++;
+			ctx->cached_cq_tail++;
+		}
 	}
 	WARN_ON_ONCE(ctx->cqe_cached > ctx->cqe_sentinel);
 	return true;

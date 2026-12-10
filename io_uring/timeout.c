@@ -116,7 +116,19 @@ static enum hrtimer_restart io_timeout_fn(struct hrtimer *timer);
 static u32 io_timeout_seq(struct io_ring_ctx *ctx)
 	__must_hold(&ctx->timeout_lock)
 {
-	return READ_ONCE(ctx->cached_cq_tail) - atomic_read(&ctx->cq_timeouts) +
+	u32 posted;
+
+	/*
+	 * With IORING_SETUP_CQE_MIXED the CQ tail is not the number of CQEs
+	 * posted: a 32b CQE takes two entries, and a dummy one may be there
+	 * to fill the last entry of the ring.
+	 */
+	if (ctx->flags & IORING_SETUP_CQE_MIXED)
+		posted = READ_ONCE(ctx->cq_mixed_posted);
+	else
+		posted = READ_ONCE(ctx->cached_cq_tail);
+
+	return posted - atomic_read(&ctx->cq_timeouts) +
 		ctx->cq_timeouts_skipped;
 }
 

@@ -447,6 +447,8 @@ struct io_ring_ctx {
 
 		void			*cq_wait_arg;
 		size_t			cq_wait_size;
+		/* CQEs posted with IORING_SETUP_CQE_MIXED, not the entries used */
+		unsigned int		cq_mixed_posted;
 	} ____cacheline_aligned_in_smp;
 
 	/*
