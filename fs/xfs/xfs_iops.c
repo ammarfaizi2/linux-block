@@ -928,7 +928,7 @@ xfs_vn_setattr_size(
 	struct inode		*inode = d_inode(dentry);
 	struct xfs_inode	*ip = XFS_I(inode);
 	struct xfs_mount	*mp = ip->i_mount;
-	xfs_off_t		oldsize = inode->i_size;
+	xfs_off_t		oldsize;
 	xfs_off_t		newsize = iattr->ia_size;
 	struct xfs_trans	*tp;
 	int			error;
@@ -947,6 +947,13 @@ xfs_vn_setattr_size(
 	error = xfs_vn_change_ok(idmap, dentry, iattr);
 	if (error)
 		return error;
+
+	/*
+	 * Wait for all direct I/O to complete before looking at the size: the
+	 * completion of an asynchronous write that extends the file updates it.
+	 */
+	inode_dio_wait(inode);
+	oldsize = inode->i_size;
 
 	/*
 	 * Short circuit the truncate case for zero length files.
@@ -968,11 +975,6 @@ xfs_vn_setattr_size(
 	error = xfs_qm_dqattach(ip);
 	if (error)
 		return error;
-
-	/*
-	 * Wait for all direct I/O to complete.
-	 */
-	inode_dio_wait(inode);
 
 	/*
 	 * Normally xfs_zoned_space_reserve is supposed to be called outside the
