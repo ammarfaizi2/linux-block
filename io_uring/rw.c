@@ -1165,6 +1165,15 @@ int io_write(struct io_kiocb *req, unsigned int issue_flags)
 		    (req->flags & REQ_F_ISREG) && iocb_is_dsync(kiocb))
 			goto ret_eagain;
 
+		/*
+		 * A buffered append that comes up short can't be finished
+		 * later: the rest would go to the end of the file as it is
+		 * then, behind whatever was appended to it in the meantime.
+		 */
+		if ((kiocb->ki_flags & (IOCB_APPEND | IOCB_DIRECT)) == IOCB_APPEND &&
+		    (req->flags & (REQ_F_ISREG | REQ_F_NOWAIT)) == REQ_F_ISREG)
+			goto ret_eagain;
+
 		kiocb->ki_flags |= IOCB_NOWAIT;
 	} else {
 		/* Ensure we clear previously set non-block flag */
