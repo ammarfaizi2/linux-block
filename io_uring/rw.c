@@ -1157,6 +1157,14 @@ int io_write(struct io_kiocb *req, unsigned int issue_flags)
 		    (req->flags & REQ_F_ISREG))
 			goto ret_eagain;
 
+		/*
+		 * A buffered sync write waits for the data and the log to
+		 * reach the disk before ->write_iter() returns.
+		 */
+		if (!(kiocb->ki_flags & IOCB_DIRECT) &&
+		    (req->flags & REQ_F_ISREG) && iocb_is_dsync(kiocb))
+			goto ret_eagain;
+
 		kiocb->ki_flags |= IOCB_NOWAIT;
 	} else {
 		/* Ensure we clear previously set non-block flag */
