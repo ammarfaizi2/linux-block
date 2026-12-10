@@ -140,9 +140,6 @@ static int __tcp_set_ulp(struct sock *sk, const struct tcp_ulp_ops *ulp_ops)
 	if (sk_has_decrypt_user(sk))
 		goto out_err;
 
-	if (sk->sk_socket)
-		clear_bit(SOCK_SUPPORT_ZC, &sk->sk_socket->flags);
-
 	err = -ENOTCONN;
 	if (!ulp_ops->clone && sk->sk_state == TCP_LISTEN)
 		goto out_err;
@@ -150,6 +147,9 @@ static int __tcp_set_ulp(struct sock *sk, const struct tcp_ulp_ops *ulp_ops)
 	err = ulp_ops->init(sk);
 	if (err)
 		goto out_err;
+
+	if (sk->sk_socket)
+		clear_bit(SOCK_SUPPORT_ZC, &sk->sk_socket->flags);
 
 	icsk->icsk_ulp_ops = ulp_ops;
 	return 0;
