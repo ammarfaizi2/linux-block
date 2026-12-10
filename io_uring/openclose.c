@@ -371,6 +371,18 @@ static int io_pipe_fixed(struct io_kiocb *req, struct file **files,
 
 	io_ring_submit_lock(ctx, issue_flags);
 
+	/*
+	 * Specific slots must both be unused. Installing would replace a
+	 * file that is there, and if the request then fails, the error path
+	 * clears the slot without being able to bring that file back.
+	 */
+	if (!alloc_slot &&
+	    (io_rsrc_node_lookup(&ctx->file_table.data, slot - 1) ||
+	     io_rsrc_node_lookup(&ctx->file_table.data, slot))) {
+		ret = -EBADF;
+		goto err;
+	}
+
 	ret = __io_fixed_fd_install(ctx, files[0], slot);
 	if (ret < 0)
 		goto err;
