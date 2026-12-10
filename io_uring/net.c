@@ -153,6 +153,20 @@ int io_shutdown(struct io_kiocb *req, unsigned int issue_flags)
 	return IOU_COMPLETE;
 }
 
+/*
+ * MSG_CMSG_COMPAT makes the socket code read and write the msghdr and the
+ * control data in the 32 bit layout. It is set for a compat ring below and
+ * must not come from a native task, sendmsg(2) and recvmsg(2) refuse it too.
+ */
+static bool io_msg_flags_forbidden(struct io_kiocb *req, unsigned int msg_flags)
+{
+	if (!(msg_flags & MSG_CMSG_COMPAT) || io_is_compat(req->ctx))
+		return false;
+	return req->opcode == IORING_OP_SENDMSG ||
+	       req->opcode == IORING_OP_RECVMSG ||
+	       req->opcode == IORING_OP_SENDMSG_ZC;
+}
+
 static bool io_net_retry(struct socket *sock, int flags)
 {
 	if (!(flags & MSG_WAITALL))
@@ -425,6 +439,8 @@ int io_sendmsg_prep(struct io_kiocb *req, const struct io_uring_sqe *sqe)
 		req->buf_index = READ_ONCE(sqe->buf_index);
 	}
 	sr->msg_flags = READ_ONCE(sqe->msg_flags) | MSG_NOSIGNAL;
+	if (io_msg_flags_forbidden(req, sr->msg_flags))
+		return -EINVAL;
 	if (sr->msg_flags & MSG_DONTWAIT)
 		req->flags |= REQ_F_NOWAIT;
 	if (req->flags & REQ_F_BUFFER_SELECT)
@@ -840,6 +856,8 @@ int io_recvmsg_prep(struct io_kiocb *req, const struct io_uring_sqe *sqe)
 		req->buf_index = READ_ONCE(sqe->buf_index);
 	}
 	sr->msg_flags = READ_ONCE(sqe->msg_flags);
+	if (io_msg_flags_forbidden(req, sr->msg_flags))
+		return -EINVAL;
 	if (sr->msg_flags & MSG_DONTWAIT)
 		req->flags |= REQ_F_NOWAIT;
 	if (sr->msg_flags & MSG_ERRQUEUE)
@@ -1503,6 +1521,8 @@ int io_send_zc_prep(struct io_kiocb *req, const struct io_uring_sqe *sqe)
 
 	zc->len = READ_ONCE(sqe->len);
 	zc->msg_flags = READ_ONCE(sqe->msg_flags) | MSG_NOSIGNAL | MSG_ZEROCOPY;
+	if (io_msg_flags_forbidden(req, zc->msg_flags))
+		return -EINVAL;
 	req->buf_index = READ_ONCE(sqe->buf_index);
 	if (zc->msg_flags & MSG_DONTWAIT)
 		req->flags |= REQ_F_NOWAIT;
