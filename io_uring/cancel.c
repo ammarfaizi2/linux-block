@@ -292,16 +292,24 @@ static int __io_sync_cancel(struct io_uring_task *tctx,
  * Sleep until a request completes, task_work or a signal comes in, or the
  * timeout expires. Only the latter returns 0. Looking for the request takes
  * mutexes, which leaves no task state to rely on, so the wake up is recorded
- * in the wait entry like wait_woken() has it.
+ * in the wait entry like wait_woken() has it. A DEFER_TASKRUN ring completes
+ * requests from local task_work, which the wait queue doesn't hear about.
  */
-static int io_sync_cancel_wait(struct wait_queue_entry *wait, ktime_t *timeout)
+static int io_sync_cancel_wait(struct io_ring_ctx *ctx,
+			       struct wait_queue_entry *wait, ktime_t *timeout)
 {
+	bool defer = ctx->flags & IORING_SETUP_DEFER_TASKRUN;
 	int ret = -EINTR;
 
-	set_current_state(TASK_INTERRUPTIBLE);
-	if (!(wait->flags & WQ_FLAG_WOKEN))
+	if (defer)
+		io_cq_wait_arm(ctx, 1);
+	else
+		set_current_state(TASK_INTERRUPTIBLE);
+	if (!(wait->flags & WQ_FLAG_WOKEN) && !io_local_work_pending(ctx))
 		ret = schedule_hrtimeout(timeout, HRTIMER_MODE_ABS);
 	__set_current_state(TASK_RUNNING);
+	if (defer)
+		atomic_set(&ctx->cq_wait_nr, IO_CQ_WAKE_INIT);
 	/* a wake up from here on is for the next look at the request */
 	smp_store_mb(wait->flags, wait->flags & ~WQ_FLAG_WOKEN);
 	return ret;
@@ -376,7 +384,7 @@ int io_sync_cancel(struct io_ring_ctx *ctx, void __user *arg)
 		ret = io_run_task_work_sig(ctx);
 		if (ret < 0)
 			break;
-		ret = io_sync_cancel_wait(&wait, &timeout);
+		ret = io_sync_cancel_wait(ctx, &wait, &timeout);
 		if (!ret) {
 			ret = -ETIME;
 			break;
