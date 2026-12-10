@@ -1282,6 +1282,13 @@ void io_rw_fail(struct io_kiocb *req)
 	int res;
 
 	res = io_fixup_rw_res(req, req->cqe.res);
+	/*
+	 * A retry that failed after some bytes were transferred ends here
+	 * and not in kiocb_done(). Those bytes are reported, notify as well.
+	 * io-wq has put the file by now, a request it failed can't.
+	 */
+	if (res > 0 && req->file)
+		io_req_io_notify(req);
 	io_req_set_res(req, res, req->cqe.flags);
 }
 
