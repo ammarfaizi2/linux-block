@@ -18,6 +18,7 @@
 #include "alloc_cache.h"
 #include "net.h"
 #include "notif.h"
+#include "poll.h"
 #include "rsrc.h"
 #include "zcrx.h"
 
@@ -698,6 +699,12 @@ retry_bundle:
 			sr->len -= ret;
 			sr->buf += ret;
 			sr->done_io += ret;
+			/*
+			 * This is progress, not a spurious poll trigger. A
+			 * bundle that runs out of poll retries isn't issued
+			 * by io-wq, it may end there with what it sent so far.
+			 */
+			io_apoll_reset_retries(req);
 			return io_net_kbuf_recyle(req, sel.buf_list, kmsg, ret);
 		}
 		if (ret == -ERESTARTSYS)
