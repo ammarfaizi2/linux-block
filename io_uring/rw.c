@@ -1066,7 +1066,9 @@ int io_read_mshot(struct io_kiocb *req, unsigned int issue_flags)
 			rw->len = 0;
 		return IOU_RETRY;
 	} else if (ret <= 0) {
-		io_kbuf_recycle(req, sel.buf_list, issue_flags);
+		/* a buffer that can't be handed back is used up, report it */
+		if (!io_kbuf_recycle(req, sel.buf_list, issue_flags))
+			cflags = io_put_kbuf(req, 0, sel.buf_list);
 		if (ret < 0) {
 			ret = io_fixup_restart_res(ret);
 			req_set_fail(req);
