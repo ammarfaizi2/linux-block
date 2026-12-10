@@ -1658,9 +1658,25 @@ fail:
 		if (req->file->f_flags & O_NONBLOCK ||
 		    req->file->f_mode & FMODE_NOWAIT) {
 			err = -ECANCELED;
-			if (io_arm_poll_handler(req, issue_flags) != IO_APOLL_OK)
+			switch (io_arm_poll_handler(req, issue_flags)) {
+			case IO_APOLL_OK:
+				return;
+			case IO_APOLL_READY:
+				/*
+				 * Poll leaves a ready request to the caller if
+				 * it doesn't have REQ_F_APOLL_MULTISHOT. If the
+				 * request was forced to io-wq, issue it from
+				 * task work instead, once. If it's here because
+				 * poll gave up on it, fail it.
+				 */
+				if (!(req->flags & REQ_F_FORCE_ASYNC))
+					goto fail;
+				req->flags &= ~REQ_F_FORCE_ASYNC;
+				io_req_task_queue(req);
+				return;
+			default:
 				goto fail;
-			return;
+			}
 		} else {
 			req->flags &= ~(REQ_F_APOLL_MULTISHOT|REQ_F_MULTISHOT);
 		}
