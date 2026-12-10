@@ -11,6 +11,7 @@
 
 #include "io_uring.h"
 #include "epoll.h"
+#include "poll.h"
 
 struct io_epoll {
 	struct file			*file;
@@ -93,8 +94,15 @@ int io_epoll_wait(struct io_kiocb *req, unsigned int issue_flags)
 	int ret;
 
 	ret = epoll_sendevents(req->file, iew->events, iew->maxevents);
-	if (ret == 0)
+	if (ret == 0) {
+		/*
+		 * Another waiter took the events, or they went away again. The
+		 * only way to wait for the next ones is poll, there is nothing
+		 * io-wq could block on once the poll retries are used up.
+		 */
+		io_apoll_reset_retries(req);
 		return -EAGAIN;
+	}
 	if (ret < 0)
 		req_set_fail(req);
 
