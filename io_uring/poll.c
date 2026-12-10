@@ -403,6 +403,13 @@ void io_poll_task_func(struct io_tw_req tw_req, io_tw_token_t tw)
 
 static void io_poll_cancel_req(struct io_kiocb *req)
 {
+	lockdep_assert_held(&req->ctx->uring_lock);
+
+	/*
+	 * It's as good as gone, don't let another cancel find it again and
+	 * take it for the request it is to end.
+	 */
+	hlist_del_init(&req->hash_node);
 	io_poll_mark_cancelled(req);
 	/* kick tw, which should complete the request */
 	io_poll_execute(req, 0, 0);
@@ -781,7 +788,6 @@ __cold bool io_poll_remove_all(struct io_ring_ctx *ctx, struct io_uring_task *tc
 
 		hlist_for_each_entry_safe(req, tmp, &hb->list, hash_node) {
 			if (io_match_task_safe(req, tctx, cancel_all)) {
-				hlist_del_init(&req->hash_node);
 				io_poll_cancel_req(req);
 				found = true;
 			}
@@ -841,9 +847,8 @@ static int io_poll_disarm(struct io_kiocb *req)
 }
 
 /*
- * Cancel every request matching @cd in one pass. Cancelled requests stay
- * hashed until their task work runs, so finding them one at a time would
- * walk past all the earlier ones on each lookup.
+ * Cancel every request matching @cd in one pass, rather than have the caller
+ * look each of them up from the start of the hash.
  */
 static int io_poll_cancel_all(struct io_ring_ctx *ctx, struct io_cancel_data *cd)
 {
