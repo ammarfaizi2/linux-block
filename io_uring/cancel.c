@@ -203,7 +203,6 @@ static int __io_async_cancel(struct io_cancel_data *cd,
 	} while (1);
 
 	/* slow path, try all io-wq's */
-	__set_current_state(TASK_RUNNING);
 	io_ring_submit_lock(ctx, issue_flags);
 	mutex_lock(&ctx->tctx_lock);
 	ret = -ENOENT;
@@ -289,6 +288,25 @@ static int __io_sync_cancel(struct io_uring_task *tctx,
 	return __io_async_cancel(cd, tctx, 0);
 }
 
+/*
+ * Sleep until a request completes, task_work or a signal comes in, or the
+ * timeout expires. Only the latter returns 0. Looking for the request takes
+ * mutexes, which leaves no task state to rely on, so the wake up is recorded
+ * in the wait entry like wait_woken() has it.
+ */
+static int io_sync_cancel_wait(struct wait_queue_entry *wait, ktime_t *timeout)
+{
+	int ret = -EINTR;
+
+	set_current_state(TASK_INTERRUPTIBLE);
+	if (!(wait->flags & WQ_FLAG_WOKEN))
+		ret = schedule_hrtimeout(timeout, HRTIMER_MODE_ABS);
+	__set_current_state(TASK_RUNNING);
+	/* a wake up from here on is for the next look at the request */
+	smp_store_mb(wait->flags, wait->flags & ~WQ_FLAG_WOKEN);
+	return ret;
+}
+
 int io_sync_cancel(struct io_ring_ctx *ctx, void __user *arg)
 	__must_hold(&ctx->uring_lock)
 {
@@ -299,7 +317,7 @@ int io_sync_cancel(struct io_ring_ctx *ctx, void __user *arg)
 	ktime_t timeout = KTIME_MAX;
 	struct io_uring_sync_cancel_reg sc;
 	struct file *file = NULL;
-	DEFINE_WAIT(wait);
+	DEFINE_WAIT_FUNC(wait, woken_wake_function);
 	int ret, i;
 
 	if (copy_from_user(&sc, arg, sizeof(sc)))
@@ -345,10 +363,9 @@ int io_sync_cancel(struct io_ring_ctx *ctx, void __user *arg)
 	 * Keep looking until we get -ENOENT. we'll get woken everytime
 	 * every time a request completes and will retry the cancelation.
 	 */
+	add_wait_queue(&ctx->cq_wait, &wait);
 	do {
 		cd.seq = atomic_inc_return(&ctx->cancel_seq);
-
-		prepare_to_wait(&ctx->cq_wait, &wait, TASK_INTERRUPTIBLE);
 
 		ret = __io_sync_cancel(current->io_uring, &cd, sc.fd);
 
@@ -359,7 +376,7 @@ int io_sync_cancel(struct io_ring_ctx *ctx, void __user *arg)
 		ret = io_run_task_work_sig(ctx);
 		if (ret < 0)
 			break;
-		ret = schedule_hrtimeout(&timeout, HRTIMER_MODE_ABS);
+		ret = io_sync_cancel_wait(&wait, &timeout);
 		if (!ret) {
 			ret = -ETIME;
 			break;
@@ -367,7 +384,7 @@ int io_sync_cancel(struct io_ring_ctx *ctx, void __user *arg)
 		mutex_lock(&ctx->uring_lock);
 	} while (1);
 
-	finish_wait(&ctx->cq_wait, &wait);
+	remove_wait_queue(&ctx->cq_wait, &wait);
 	mutex_lock(&ctx->uring_lock);
 
 	if (ret == -ENOENT || ret > 0)
