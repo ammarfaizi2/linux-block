@@ -846,6 +846,13 @@ static int io_rw_init_file(struct io_kiocb *req, fmode_t mode, int rw_type)
 
 	if (unlikely(!(file->f_mode & mode)))
 		return -EBADF;
+	/*
+	 * Without a read or write method the IO can only fail. Say so now,
+	 * a pollable file would otherwise be waited on for an event first.
+	 */
+	if (unlikely(!(file->f_mode & (rw_type == READ ? FMODE_CAN_READ :
+							  FMODE_CAN_WRITE))))
+		return -EINVAL;
 
 	if (!(req->flags & REQ_F_FIXED_FILE))
 		req->flags |= io_file_get_flags(file);
