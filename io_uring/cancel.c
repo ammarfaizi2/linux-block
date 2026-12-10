@@ -619,10 +619,13 @@ static s64 tctx_inflight_exit(struct io_uring_task *tctx)
 	unsigned long index;
 	s64 inflight;
 
-	inflight = tctx_inflight(tctx, false);
+	/*
+	 * Only the notifications of this task, a ring may be shared and those
+	 * of other tasks aren't part of our count. The caller re-evaluates
+	 * until done.
+	 */
+	inflight = tctx_inflight(tctx, false) - atomic_read(&tctx->nr_notifs);
 	xa_for_each(&tctx->xa, index, node) {
-		/* unlocked read is fine, the caller re-evaluates until done */
-		inflight -= data_race(node->ctx->nr_notifs);
 		/* takes ->uring_lock, we hold nothing on the group exit path */
 		inflight -= io_timeouts_armed(node->ctx, tctx);
 	}

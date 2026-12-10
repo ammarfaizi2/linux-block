@@ -37,6 +37,7 @@ static void io_notif_tw_complete(struct io_tw_req tw_req, io_tw_token_t tw)
 
 		nd = nd->next;
 		ctx->nr_notifs--;
+		atomic_dec(&notif->tctx->nr_notifs);
 		io_req_task_complete((struct io_tw_req){notif}, tw);
 	} while (nd);
 }
@@ -126,6 +127,7 @@ struct io_kiocb *io_alloc_notif(struct io_ring_ctx *ctx)
 	notif->flags = 0;
 	notif->file = NULL;
 	notif->tctx = current->io_uring;
+	atomic_inc(&notif->tctx->nr_notifs);
 	io_get_task_refs(1);
 	notif->file_node = NULL;
 	notif->buf_node = NULL;
