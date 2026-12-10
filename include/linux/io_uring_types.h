@@ -468,6 +468,8 @@ struct io_ring_ctx {
 		struct list_head	timeout_list;
 		struct list_head	ltimeout_list;
 		unsigned		cq_last_tm_flush;
+		/* timeouts in ->cq_timeouts that didn't post a CQE */
+		unsigned int		cq_timeouts_skipped;
 	} ____cacheline_aligned_in_smp;
 
 	spinlock_t		completion_lock;

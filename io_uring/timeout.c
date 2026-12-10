@@ -107,6 +107,19 @@ static inline bool io_timeout_finish(struct io_timeout *timeout,
 
 static enum hrtimer_restart io_timeout_fn(struct hrtimer *timer);
 
+/*
+ * The number of CQEs posted that were not for a timeout, which is what a
+ * sequence timeout counts. A timeout is added to ->cq_timeouts when it ends,
+ * to make up for the CQE it is about to post. One that completes successfully
+ * with IOSQE_CQE_SKIP_SUCCESS set never posts it, take those out again.
+ */
+static u32 io_timeout_seq(struct io_ring_ctx *ctx)
+	__must_hold(&ctx->timeout_lock)
+{
+	return READ_ONCE(ctx->cached_cq_tail) - atomic_read(&ctx->cq_timeouts) +
+		ctx->cq_timeouts_skipped;
+}
+
 static void io_timeout_complete(struct io_tw_req tw_req, io_tw_token_t tw)
 {
 	struct io_kiocb *req = tw_req.req;
@@ -124,6 +137,13 @@ static void io_timeout_complete(struct io_tw_req tw_req, io_tw_token_t tw)
 			raw_spin_unlock_irq(&ctx->timeout_lock);
 			return;
 		}
+	}
+
+	/* failing the request clears the flag, see req_set_fail() */
+	if (req->flags & REQ_F_CQE_SKIP) {
+		raw_spin_lock_irq(&ctx->timeout_lock);
+		ctx->cq_timeouts_skipped++;
+		raw_spin_unlock_irq(&ctx->timeout_lock);
 	}
 
 	io_req_task_complete(tw_req, tw);
@@ -149,7 +169,7 @@ static __cold bool io_flush_killed_timeouts(struct list_head *list, int err)
 	return true;
 }
 
-static void io_kill_timeout(struct io_kiocb *req, struct list_head *list)
+static bool io_kill_timeout(struct io_kiocb *req, struct list_head *list)
 	__must_hold(&req->ctx->timeout_lock)
 {
 	struct io_timeout_data *io = req->async_data;
@@ -160,7 +180,9 @@ static void io_kill_timeout(struct io_kiocb *req, struct list_head *list)
 		atomic_set(&req->ctx->cq_timeouts,
 			atomic_read(&req->ctx->cq_timeouts) + 1);
 		list_move_tail(&timeout->list, list);
+		return true;
 	}
+	return false;
 }
 
 __cold void io_flush_timeouts(struct io_ring_ctx *ctx)
@@ -170,7 +192,7 @@ __cold void io_flush_timeouts(struct io_ring_ctx *ctx)
 	u32 seq;
 
 	raw_spin_lock_irq(&ctx->timeout_lock);
-	seq = READ_ONCE(ctx->cached_cq_tail) - atomic_read(&ctx->cq_timeouts);
+	seq = io_timeout_seq(ctx);
 
 	/*
 	 * A fired timeout bumps ->cq_timeouts before its CQE is posted, which
@@ -199,7 +221,10 @@ __cold void io_flush_timeouts(struct io_ring_ctx *ctx)
 		if (events_got < events_needed)
 			break;
 
-		io_kill_timeout(req, &list);
+		/* completes with 0, so the CQE is skipped if that was asked for */
+		if (io_kill_timeout(req, &list) &&
+		    (req->flags & REQ_F_CQE_SKIP))
+			ctx->cq_timeouts_skipped++;
 	}
 	ctx->cq_last_tm_flush = seq;
 	raw_spin_unlock_irq(&ctx->timeout_lock);
@@ -711,7 +736,7 @@ int io_timeout(struct io_kiocb *req, unsigned int issue_flags)
 		goto add;
 	}
 
-	tail = data_race(ctx->cached_cq_tail) - atomic_read(&ctx->cq_timeouts);
+	tail = io_timeout_seq(ctx);
 
 	/*
 	 * Update the last seq here in case io_flush_timeouts() hasn't, it only
