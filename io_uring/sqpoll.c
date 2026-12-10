@@ -300,6 +300,18 @@ static bool io_sq_tw_pending(void)
 	return !mpscq_empty(&tctx->task_list);
 }
 
+/*
+ * Set the CPUs of the thread the way sched_setaffinity() does, as a requested
+ * affinity. It replaces the one the thread inherited from the task that
+ * created it, which set_cpus_allowed_ptr() would restrict the new mask to,
+ * and the scheduler applies it again when the cpuset of the thread changes.
+ */
+static void io_sq_thread_set_cpus(const struct cpumask *mask)
+{
+	if (sched_setaffinity(0, mask))
+		set_cpus_allowed_ptr(current, mask);
+}
+
 static int io_sq_thread(void *data)
 {
 	struct io_sq_data *sqd = data;
@@ -324,9 +336,9 @@ static int io_sq_thread(void *data)
 	sqd->task_pid = current->pid;
 
 	if (sqd->sq_cpu != -1) {
-		set_cpus_allowed_ptr(current, cpumask_of(sqd->sq_cpu));
+		io_sq_thread_set_cpus(cpumask_of(sqd->sq_cpu));
 	} else {
-		set_cpus_allowed_ptr(current, cpu_online_mask);
+		io_sq_thread_set_cpus(cpu_possible_mask);
 		sqd->sq_cpu = raw_smp_processor_id();
 	}
 
