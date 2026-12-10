@@ -160,6 +160,19 @@ static bool io_net_retry(struct socket *sock, int flags)
 	return sock->type == SOCK_STREAM || sock->type == SOCK_SEQPACKET;
 }
 
+/*
+ * A short receive is retried for the rest of the data, on the assumption
+ * that the first part is gone from the socket. A peek leaves it queued and
+ * would get the same data again, and a message from the error queue is
+ * complete as it is.
+ */
+static bool io_recv_retry(struct socket *sock, int flags)
+{
+	if (flags & (MSG_PEEK | MSG_ERRQUEUE))
+		return false;
+	return io_net_retry(sock, flags);
+}
+
 static void io_netmsg_iovec_free(struct io_async_msghdr *kmsg)
 {
 	if (kmsg->vec.iovec)
@@ -1142,7 +1155,7 @@ retry_multishot:
 			io_kbuf_recycle(req, sel.buf_list, issue_flags);
 			return IOU_RETRY;
 		}
-		if (ret > 0 && io_net_retry(sock, flags) &&
+		if (ret > 0 && io_recv_retry(sock, flags) &&
 		    io_net_kbuf_can_retry(req, sel.buf_list, kmsg)) {
 			sr->done_io += ret;
 			/* msg_name and msg_namelen are filled in, leave them */
@@ -1321,7 +1334,7 @@ retry_multishot:
 			goto finish;
 		}
 		/* likewise, a bundle that came back for more doesn't wait */
-		if (ret > 0 && io_net_retry(sock, flags) &&
+		if (ret > 0 && io_recv_retry(sock, flags) &&
 		    !(sr->flags & IORING_RECV_RETRY) &&
 		    io_net_kbuf_can_retry(req, sel.buf_list, kmsg)) {
 			sr->len -= ret;
