@@ -907,9 +907,12 @@ static inline bool io_recv_finish(struct io_kiocb *req,
 			goto finish;
 		/*
 		 * If more is available AND it was a full transfer, retry and
-		 * append to this one
+		 * append to this one. Not from io-wq: the buffer ring isn't
+		 * locked between the two selections, another request may get
+		 * the buffer that follows the ones of this bundle.
 		 */
 		if (!(sr->flags & IORING_RECV_NO_RETRY) &&
+		    !(issue_flags & IO_URING_F_UNLOCKED) &&
 		    kmsg->msg.msg_inq > 1 && this_ret > 0 &&
 		    !iov_iter_count(&kmsg->msg.msg_iter)) {
 			req->cqe.flags = cflags & ~CQE_F_MASK;
