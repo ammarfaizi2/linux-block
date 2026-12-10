@@ -164,10 +164,14 @@ static bool io_net_retry(struct socket *sock, int flags)
  * A short SOCK_SEQPACKET receive is a whole record. Retrying it would append
  * the next record. AF_ALG is SOCK_SEQPACKET without records and relies on
  * the retry, so leave it as it was.
+ *
+ * A retry also assumes that the first part is gone from the socket. A peek
+ * leaves it queued and would get the same data again, and a message from the
+ * error queue is complete as it is.
  */
 static bool io_net_recv_retry(struct socket *sock, int flags)
 {
-	if (!(flags & MSG_WAITALL))
+	if (!(flags & MSG_WAITALL) || (flags & (MSG_PEEK | MSG_ERRQUEUE)))
 		return false;
 	return sock->type == SOCK_STREAM || sock->sk->sk_family == AF_ALG;
 }
