@@ -19,6 +19,10 @@ struct io_timeout {
 	u32				off;
 	u32				target_seq;
 	u32				repeats;
+	/* multishot: expired, and its task_work decides whether it goes on */
+	bool				fired;
+	/* multishot: found like that by a cancel, don't arm it again */
+	bool				stop;
 	struct list_head		list;
 	/* head of the link, used by linked timeouts only */
 	struct io_kiocb			*head;
@@ -142,15 +146,28 @@ static void io_timeout_complete(struct io_tw_req tw_req, io_tw_token_t tw)
 	struct io_timeout_data *data = req->async_data;
 	struct io_ring_ctx *ctx = req->ctx;
 
-	if (!io_timeout_finish(timeout, data)) {
-		if (!tw.cancel &&
-		    io_req_post_cqe(req, -ETIME, IORING_CQE_F_MORE)) {
+	if (data->flags & IORING_TIMEOUT_MULTISHOT) {
+		bool more = !io_timeout_finish(timeout, data) && !tw.cancel &&
+			    io_req_post_cqe(req, -ETIME, IORING_CQE_F_MORE);
+
+		raw_spin_lock_irq(&ctx->timeout_lock);
+		timeout->fired = false;
+		if (more && !timeout->stop) {
 			/* re-arm timer */
-			raw_spin_lock_irq(&ctx->timeout_lock);
-			list_add(&timeout->list, ctx->timeout_list.prev);
+			list_move_tail(&timeout->list, &ctx->timeout_list);
 			hrtimer_start(&data->timer, data->time, data->mode);
 			raw_spin_unlock_irq(&ctx->timeout_lock);
 			return;
+		}
+		list_del_init(&timeout->list);
+		/* this expiry has its CQE, the one to come is on top */
+		if (more)
+			atomic_set(&ctx->cq_timeouts,
+				   atomic_read(&ctx->cq_timeouts) + 1);
+		raw_spin_unlock_irq(&ctx->timeout_lock);
+		if (more) {
+			req_set_fail(req);
+			io_req_set_res(req, -ECANCELED, 0);
 		}
 	}
 
@@ -187,11 +204,16 @@ static __cold bool io_flush_killed_timeouts(struct list_head *list, int err)
 static bool io_kill_timeout(struct io_kiocb *req, struct list_head *list)
 	__must_hold(&req->ctx->timeout_lock)
 {
+	struct io_timeout *timeout = io_kiocb_to_cmd(req, struct io_timeout);
 	struct io_timeout_data *io = req->async_data;
 
-	if (hrtimer_try_to_cancel(&io->timer) != -1) {
-		struct io_timeout *timeout = io_kiocb_to_cmd(req, struct io_timeout);
+	/* its task_work is queued and ends it */
+	if (timeout->fired) {
+		timeout->stop = true;
+		return false;
+	}
 
+	if (hrtimer_try_to_cancel(&io->timer) != -1) {
 		atomic_set(&req->ctx->cq_timeouts,
 			atomic_read(&req->ctx->cq_timeouts) + 1);
 		list_move_tail(&timeout->list, list);
@@ -356,7 +378,14 @@ static enum hrtimer_restart io_timeout_fn(struct hrtimer *timer)
 	unsigned long flags;
 
 	raw_spin_lock_irqsave(&ctx->timeout_lock, flags);
-	list_del_init(&timeout->list);
+	/*
+	 * A multishot timeout stays where a cancel finds it until its
+	 * task_work has run, it may be armed again there.
+	 */
+	if (data->flags & IORING_TIMEOUT_MULTISHOT)
+		timeout->fired = true;
+	else
+		list_del_init(&timeout->list);
 	atomic_set(&ctx->cq_timeouts,
 		atomic_read(&ctx->cq_timeouts) + 1);
 	raw_spin_unlock_irqrestore(&ctx->timeout_lock, flags);
@@ -386,7 +415,7 @@ static struct io_kiocb *io_timeout_find(struct io_ring_ctx *ctx,
 }
 
 static struct io_kiocb *io_timeout_extract(struct io_ring_ctx *ctx,
-					   struct io_cancel_data *cd)
+					   struct io_cancel_data *cd, bool stop)
 	__must_hold(&ctx->timeout_lock)
 {
 	struct io_kiocb *req = io_timeout_find(ctx, cd);
@@ -396,10 +425,16 @@ static struct io_kiocb *io_timeout_extract(struct io_ring_ctx *ctx,
 	if (!req)
 		return ERR_PTR(-ENOENT);
 
+	timeout = io_kiocb_to_cmd(req, struct io_timeout);
+	/* a multishot timeout that expired, its task_work has the request */
+	if (timeout->fired) {
+		if (stop)
+			timeout->stop = true;
+		return ERR_PTR(-EINPROGRESS);
+	}
 	io = req->async_data;
 	if (hrtimer_try_to_cancel(&io->timer) == -1)
 		return ERR_PTR(-EALREADY);
-	timeout = io_kiocb_to_cmd(req, struct io_timeout);
 	list_del_init(&timeout->list);
 	return req;
 }
@@ -410,12 +445,15 @@ int io_timeout_cancel(struct io_ring_ctx *ctx, struct io_cancel_data *cd)
 	struct io_kiocb *req;
 
 	raw_spin_lock_irq(&ctx->timeout_lock);
-	req = io_timeout_extract(ctx, cd);
+	req = io_timeout_extract(ctx, cd, true);
 	if (!IS_ERR(req))
 		atomic_set(&ctx->cq_timeouts,
 			   atomic_read(&ctx->cq_timeouts) + 1);
 	raw_spin_unlock_irq(&ctx->timeout_lock);
 
+	/* told not to go on, its task_work completes it */
+	if (req == ERR_PTR(-EINPROGRESS))
+		return 0;
 	if (IS_ERR(req))
 		return PTR_ERR(req);
 	io_req_task_queue_fail(req, -ECANCELED);
@@ -547,7 +585,12 @@ static int io_timeout_update(struct io_ring_ctx *ctx, __u64 user_data,
 	if ((data->flags & IORING_TIMEOUT_MULTISHOT) && mode == HRTIMER_MODE_ABS)
 		return -EINVAL;
 
-	req = io_timeout_extract(ctx, &cd);
+	req = io_timeout_extract(ctx, &cd, false);
+	if (req == ERR_PTR(-EINPROGRESS)) {
+		/* its task_work arms it again, with the new time */
+		data->time = time;
+		return 0;
+	}
 	if (IS_ERR(req))
 		return PTR_ERR(req);
 	/* for a multishot request this isn't a sequence, keep the repeats */
@@ -672,6 +715,8 @@ static int __io_timeout_prep(struct io_kiocb *req,
 
 	INIT_LIST_HEAD(&timeout->list);
 	timeout->off = off;
+	timeout->fired = false;
+	timeout->stop = false;
 	if (unlikely(off && !(req->ctx->int_flags & IO_RING_F_OFF_TIMEOUT_USED)))
 		req->ctx->int_flags |= IO_RING_F_OFF_TIMEOUT_USED;
 	/*
