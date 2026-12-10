@@ -64,7 +64,8 @@ static inline bool io_wq_is_hashed(struct io_wq_work *work)
 typedef bool (work_cancel_fn)(struct io_wq_work *, void *);
 
 enum io_wq_cancel io_wq_cancel_cb(struct io_wq *wq, work_cancel_fn *cancel,
-					void *data, bool cancel_all);
+					void *data, bool cancel_all,
+					int *nr_pending);
 
 #if defined(CONFIG_IO_WQ)
 extern void io_wq_worker_sleeping(struct task_struct *);

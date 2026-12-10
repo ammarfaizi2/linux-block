@@ -2521,7 +2521,7 @@ static __cold void io_ring_ctx_cancel(struct io_ring_ctx *ctx)
 		tsk = sqpoll_task_locked(sqd);
 		if (tsk && tsk->io_uring && tsk->io_uring->io_wq)
 			io_wq_cancel_cb(tsk->io_uring->io_wq,
-					io_cancel_ctx_cb, ctx, true);
+					io_cancel_ctx_cb, ctx, true, NULL);
 		io_sq_thread_unpark(sqd);
 	}
 

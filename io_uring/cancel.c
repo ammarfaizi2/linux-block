@@ -88,14 +88,21 @@ static int io_async_cancel_one(struct io_uring_task *tctx,
 			       struct io_cancel_data *cd)
 {
 	enum io_wq_cancel cancel_ret;
-	int ret = 0;
+	int ret = 0, nr_pending = 0;
 	bool all;
 
 	if (!tctx || !tctx->io_wq)
 		return -ENOENT;
 
 	all = cd->flags & (IORING_ASYNC_CANCEL_ALL|IORING_ASYNC_CANCEL_ANY);
-	cancel_ret = io_wq_cancel_cb(tctx->io_wq, io_cancel_cb, cd, all);
+	cancel_ret = io_wq_cancel_cb(tctx->io_wq, io_cancel_cb, cd, all,
+				     &nr_pending);
+	/*
+	 * Pending work is gone, and the caller counts what it cancels. Work
+	 * that is running as well is found again by the next call.
+	 */
+	if (all && nr_pending)
+		return nr_pending;
 	switch (cancel_ret) {
 	case IO_WQ_CANCEL_OK:
 		ret = 0;
@@ -124,8 +131,8 @@ int io_try_cancel(struct io_uring_task *tctx, struct io_cancel_data *cd,
 	 * Fall-through even for -EALREADY, as we may have poll armed
 	 * that need unarming.
 	 */
-	if (!ret)
-		return 0;
+	if (ret >= 0)
+		return ret;
 	if (ret == -EALREADY)
 		cd->running = true;
 
@@ -198,7 +205,7 @@ static int __io_async_cancel(struct io_cancel_data *cd,
 			break;
 		if (!all)
 			return ret;
-		/* poll, futex and waitid return how many they cancelled */
+		/* io-wq, poll, futex and waitid return how many they cancelled */
 		nr += max(ret, 1);
 	} while (1);
 
@@ -214,7 +221,7 @@ static int __io_async_cancel(struct io_cancel_data *cd,
 		if (ret != -ENOENT) {
 			if (!all)
 				break;
-			nr++;
+			nr += max(ret, 1);
 		}
 	}
 	mutex_unlock(&ctx->tctx_lock);
@@ -552,7 +559,8 @@ static __cold bool io_uring_try_cancel_iowq(struct io_ring_ctx *ctx)
 		 */
 		if (!tctx || !tctx->io_wq)
 			continue;
-		cret = io_wq_cancel_cb(tctx->io_wq, io_cancel_ctx_cb, ctx, true);
+		cret = io_wq_cancel_cb(tctx->io_wq, io_cancel_ctx_cb, ctx, true,
+				       NULL);
 		ret |= (cret != IO_WQ_CANCEL_NOTFOUND);
 	}
 	mutex_unlock(&ctx->tctx_lock);
@@ -589,7 +597,7 @@ __cold bool io_uring_try_cancel_requests(struct io_ring_ctx *ctx,
 		 * it's fine as the task is in exit/exec.
 		 */
 		cret = io_wq_cancel_cb(tctx->io_wq, io_cancel_task_cb,
-				       &cancel, true);
+				       &cancel, true, NULL);
 		ret |= (cret != IO_WQ_CANCEL_NOTFOUND);
 	}
 
