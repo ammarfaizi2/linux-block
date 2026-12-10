@@ -2534,6 +2534,7 @@ error_undo:
 			 &fs_devices->alloc_list);
 		device->fs_devices->rw_devices++;
 		btrfs_update_per_profile_avail(fs_info);
+		btrfs_clear_space_info_full(fs_info);
 		mutex_unlock(&fs_info->chunk_mutex);
 	}
 	return ret;
@@ -5547,6 +5548,7 @@ done:
 			device->fs_devices->total_rw_bytes += diff;
 			atomic64_add(free_diff, &fs_info->free_chunk_space);
 		}
+		btrfs_clear_space_info_full(fs_info);
 		mutex_unlock(&fs_info->chunk_mutex);
 	}
 	return ret;
