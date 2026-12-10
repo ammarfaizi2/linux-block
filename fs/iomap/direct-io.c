@@ -736,6 +736,16 @@ __iomap_dio_rw(struct kiocb *iocb, struct iov_iter *iter,
 	if (iocb->ki_flags & IOCB_NOWAIT)
 		iomi.flags |= IOMAP_NOWAIT;
 
+	/*
+	 * When the I/O is waited for synchronously below, the wait does not
+	 * poll (see the loop at the end of this function). A bio marked for
+	 * polling would then have no one to poll it, so clear the polling
+	 * hint for an async iocb that is nonetheless completed synchronously,
+	 * e.g. an io_uring IOPOLL write that a filesystem forces to wait.
+	 */
+	if (wait_for_completion)
+		iocb->ki_flags &= ~IOCB_HIPRI;
+
 	if (iov_iter_rw(iter) == READ) {
 		if (iomi.pos >= dio->i_size)
 			goto out_free_dio;
