@@ -898,8 +898,16 @@ static inline bool io_recv_finish(struct io_kiocb *req,
 		size_t this_ret = sel->val - sr->done_io;
 
 		cflags |= io_put_kbufs(req, consumed, sel->buf_list, io_bundle_nbufs(kmsg, consumed));
-		if (sr->flags & IORING_RECV_RETRY)
-			cflags = req->cqe.flags | (cflags & CQE_F_MASK);
+		if (sr->flags & IORING_RECV_RETRY) {
+			/*
+			 * If the retry added nothing, the last buffer of the
+			 * bundle is still as the first part left it.
+			 */
+			if (consumed <= 0)
+				cflags = (cflags & ~IORING_CQE_F_BUF_MORE) |
+					 (req->cqe.flags & IORING_CQE_F_BUF_MORE);
+			cflags = (req->cqe.flags & ~CQE_F_MASK) | (cflags & CQE_F_MASK);
+		}
 		if (sr->mshot_len && sel->val >= sr->mshot_len)
 			sr->flags |= IORING_RECV_MSHOT_CAP;
 		/* bundle with no more immediate buffers, we're done */
@@ -917,7 +925,8 @@ static inline bool io_recv_finish(struct io_kiocb *req,
 		    !(issue_flags & IO_URING_F_UNLOCKED) &&
 		    kmsg->msg.msg_inq > 1 && this_ret > 0 &&
 		    !iov_iter_count(&kmsg->msg.msg_iter)) {
-			req->cqe.flags = cflags & ~CQE_F_MASK;
+			req->cqe.flags = cflags & ~(IORING_CQE_F_SOCK_NONEMPTY |
+						    IORING_CQE_F_MORE);
 			sr->len = kmsg->msg.msg_inq;
 			sr->done_io += this_ret;
 			sr->flags |= IORING_RECV_RETRY;
