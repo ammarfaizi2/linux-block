@@ -1932,13 +1932,28 @@ int io_connect(struct io_kiocb *req, unsigned int issue_flags)
 	if (connect->in_progress) {
 		struct poll_table_struct pt = { ._key = EPOLLERR };
 
-		if (vfs_poll(req->file, &pt) & EPOLLERR)
-			goto get_sock_err;
+		/*
+		 * EPOLLERR is also set while the socket's error queue holds
+		 * something. Only a pending socket error ends the connect.
+		 */
+		if (vfs_poll(req->file, &pt) & EPOLLERR) {
+			ret = sock_error(sock_from_file(req->file)->sk);
+			if (ret)
+				goto out;
+		}
 	}
 
 	file_flags = force_nonblock ? O_NONBLOCK : 0;
 
 	ret = __sys_connect_file(req->file, addr, connect->addr_len, file_flags);
+	/*
+	 * Not every wakeup means that the connect is done, the socket also
+	 * wakes its waiters when for example SO_SNDBUF is set. A connect that
+	 * is still in progress answers a second attempt with -EALREADY: wait
+	 * again.
+	 */
+	if (ret == -EALREADY && connect->in_progress && force_nonblock)
+		return -EAGAIN;
 	if ((ret == -EAGAIN || ret == -EINPROGRESS || ret == -ECONNABORTED)
 	    && force_nonblock) {
 		if (ret == -EINPROGRESS) {
@@ -1968,10 +1983,8 @@ int io_connect(struct io_kiocb *req, unsigned int issue_flags)
 		 * which means the previous result is good. For both of these,
 		 * grab the sock_error() and use that for the completion.
 		 */
-		if (ret == -EBADFD || ret == -EISCONN) {
-get_sock_err:
+		if (ret == -EBADFD || ret == -EISCONN)
 			ret = sock_error(sock_from_file(req->file)->sk);
-		}
 	}
 	if (ret == -ERESTARTSYS)
 		ret = -EINTR;
