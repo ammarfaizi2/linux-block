@@ -41,11 +41,15 @@ static bool io_file_supports_nowait(struct io_kiocb *req, __poll_t mask)
 	/* If FMODE_NOWAIT is set for a file, we're golden */
 	if (req->flags & REQ_F_SUPPORT_NOWAIT)
 		return true;
-	/* No FMODE_NOWAIT, if we can poll, check the status */
+	/*
+	 * No FMODE_NOWAIT, if we can poll, check the status. A pending error
+	 * or hangup doesn't wait for the requested event either, the attempt
+	 * is what reports it.
+	 */
 	if (io_file_can_poll(req)) {
 		struct poll_table_struct pt = { ._key = mask };
 
-		return vfs_poll(req->file, &pt) & mask;
+		return vfs_poll(req->file, &pt) & (mask | EPOLLERR | EPOLLHUP);
 	}
 	/* No FMODE_NOWAIT support, and file isn't pollable. Tough luck. */
 	return false;
