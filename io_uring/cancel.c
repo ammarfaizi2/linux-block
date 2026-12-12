@@ -50,7 +50,8 @@ bool io_cancel_req_match(struct io_kiocb *req, struct io_cancel_data *cd)
 	if (cd->flags & IORING_ASYNC_CANCEL_ANY)
 		goto check_seq;
 	if (cd->flags & IORING_ASYNC_CANCEL_FD) {
-		if (req->file != cd->file)
+		/* io-wq drops the file of running work as it completes */
+		if (READ_ONCE(req->file) != cd->file)
 			return false;
 	}
 	if (cd->flags & IORING_ASYNC_CANCEL_OP) {
