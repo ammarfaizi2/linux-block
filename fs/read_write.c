@@ -868,7 +868,7 @@ ssize_t vfs_iocb_iter_read(struct file *file, struct kiocb *iocb,
 
 	ret = file->f_op->read_iter(iocb, iter);
 out:
-	if (ret >= 0)
+	if (ret > 0)
 		fsnotify_access(file);
 	return ret;
 }
@@ -896,7 +896,7 @@ ssize_t vfs_iter_read(struct file *file, struct iov_iter *iter, loff_t *ppos,
 
 	ret = do_iter_readv_writev(file, iter, ppos, READ, flags);
 out:
-	if (ret >= 0)
+	if (ret > 0)
 		fsnotify_access(file);
 	return ret;
 }
@@ -1000,7 +1000,7 @@ static ssize_t vfs_readv(struct file *file, const struct iovec __user *vec,
 	else
 		ret = do_loop_readv_writev(file, &iter, pos, READ, flags);
 out:
-	if (ret >= 0)
+	if (ret > 0)
 		fsnotify_access(file);
 	kfree(iov);
 	return ret;
