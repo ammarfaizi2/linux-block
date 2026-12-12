@@ -243,6 +243,9 @@ void io_poison_req(struct io_kiocb *req);
 static inline void io_lockdep_assert_cq_locked(struct io_ring_ctx *ctx)
 {
 #if defined(CONFIG_PROVE_LOCKING)
+	/* fixed at setup, other ->int_flags bits change under ->uring_lock */
+	bool task_complete = data_race(ctx->int_flags) & IO_RING_F_TASK_COMPLETE;
+
 	lockdep_assert(in_task());
 
 	if (ctx->flags & IORING_SETUP_DEFER_TASKRUN)
@@ -250,7 +253,7 @@ static inline void io_lockdep_assert_cq_locked(struct io_ring_ctx *ctx)
 
 	if (ctx->flags & IORING_SETUP_IOPOLL) {
 		lockdep_assert_held(&ctx->uring_lock);
-	} else if (!(ctx->int_flags & IO_RING_F_TASK_COMPLETE)) {
+	} else if (!task_complete) {
 		lockdep_assert_held(&ctx->completion_lock);
 	} else if (ctx->submitter_task) {
 		/*
