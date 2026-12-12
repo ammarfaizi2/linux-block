@@ -16,7 +16,8 @@
 #include "wait.h"
 #include "mpscq.h"
 
-static void ctx_flush_and_put(struct io_ring_ctx *ctx, io_tw_token_t tw)
+static void ctx_flush_and_put(struct io_ring_ctx *ctx, const struct cred *creds,
+			      io_tw_token_t tw)
 {
 	if (!ctx)
 		return;
@@ -25,6 +26,8 @@ static void ctx_flush_and_put(struct io_ring_ctx *ctx, io_tw_token_t tw)
 
 	io_submit_flush_completions(ctx);
 	mutex_unlock(&ctx->uring_lock);
+	if (creds)
+		revert_creds(creds);
 	percpu_ref_put(&ctx->refs);
 }
 
@@ -64,6 +67,7 @@ void tctx_task_work_run(struct io_uring_task *tctx, unsigned int max_entries,
 			unsigned int *count)
 {
 	struct io_ring_ctx *ctx = NULL;
+	const struct cred *creds = NULL;
 	struct io_tw_state ts = { };
 
 	while (*count < max_entries) {
@@ -80,18 +84,28 @@ void tctx_task_work_run(struct io_uring_task *tctx, unsigned int max_entries,
 			 * Give it a chance to finish rather than spinning,
 			 * and don't sit on the ctx lock while doing so.
 			 */
-			ctx_flush_and_put(ctx, ts);
+			ctx_flush_and_put(ctx, creds, ts);
 			ctx = NULL;
+			creds = NULL;
 			cond_resched();
 			continue;
 		}
 		req = container_of(node, struct io_kiocb, io_task_work.node);
 		if (req->ctx != ctx) {
-			ctx_flush_and_put(ctx, ts);
+			ctx_flush_and_put(ctx, creds, ts);
+			creds = NULL;
 			ctx = req->ctx;
 			mutex_lock(&ctx->uring_lock);
 			percpu_ref_get(&ctx->refs);
 			ts.cancel = io_should_terminate_tw(ctx);
+			/*
+			 * An SQPOLL thread runs the task work of every ring
+			 * attached to it, which may have been set up with
+			 * different credentials. Run each ring's work under
+			 * its own, as the submission side does.
+			 */
+			if (ctx->sq_creds && ctx->sq_creds != current_cred())
+				creds = override_creds(ctx->sq_creds);
 		}
 		INDIRECT_CALL_2(req->io_task_work.func,
 				io_poll_task_func, io_req_rw_complete,
@@ -105,12 +119,13 @@ void tctx_task_work_run(struct io_uring_task *tctx, unsigned int max_entries,
 		if (mpscq_pop_emptied(&tctx->task_list, tctx->task_head))
 			break;
 		if (unlikely(need_resched())) {
-			ctx_flush_and_put(ctx, ts);
+			ctx_flush_and_put(ctx, creds, ts);
 			ctx = NULL;
+			creds = NULL;
 			cond_resched();
 		}
 	}
-	ctx_flush_and_put(ctx, ts);
+	ctx_flush_and_put(ctx, creds, ts);
 
 	/*
 	 * Relaxed read is enough as only the task itself sets ->in_cancel.
