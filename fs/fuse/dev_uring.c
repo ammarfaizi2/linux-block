@@ -226,6 +226,8 @@ static bool ent_list_request_expired(struct fuse_chan *fch, struct list_head *li
 		return false;
 
 	req = ent->fuse_req;
+	if (!req)
+		return false;
 
 	return time_is_before_jiffies(req->create_time +
 				      fch->timeout.req_timeout);
@@ -472,8 +474,37 @@ static void fuse_uring_stop_list_entries(struct list_head *head,
 	}
 }
 
+/*
+ * A request assigned to an entry waits for fuse_uring_send_in_task(), which
+ * only runs when the server task runs its io_uring task work. End such
+ * requests now, so that their waiters don't depend on the server; the task
+ * work releases the entry once it finds the request gone.
+ */
+static void fuse_uring_end_assigned_requests(struct fuse_ring_queue *queue)
+{
+	struct fuse_ring_ent *ent;
+	struct fuse_req *req, *next;
+	LIST_HEAD(to_end);
+
+	spin_lock(&queue->lock);
+	list_for_each_entry(ent, &queue->ent_w_req_queue, list) {
+		req = ent->fuse_req;
+		if (!req)
+			continue;
+		ent->fuse_req = NULL;
+		list_add_tail(&req->list, &to_end);
+	}
+	spin_unlock(&queue->lock);
+
+	list_for_each_entry_safe(req, next, &to_end, list) {
+		list_del_init(&req->list);
+		fuse_uring_stop_fuse_req_end(req);
+	}
+}
+
 static void fuse_uring_teardown_entries(struct fuse_ring_queue *queue)
 {
+	fuse_uring_end_assigned_requests(queue);
 	fuse_uring_stop_list_entries(&queue->ent_in_userspace, queue,
 				     FRRS_USERSPACE);
 	fuse_uring_stop_list_entries(&queue->ent_avail_queue, queue,
@@ -1745,10 +1776,30 @@ static void fuse_uring_send_in_task(struct io_tw_req tw_req, io_tw_token_t tw)
 	struct io_uring_cmd *cmd = io_uring_cmd_from_tw(tw_req);
 	struct fuse_ring_ent *ent = uring_cmd_to_ring_ent(cmd);
 	struct fuse_ring_queue *queue = ent->queue;
+	struct fuse_req *req;
 	int err;
 
+	/*
+	 * Take the entry off ent_w_req_queue, so that an abort no longer
+	 * ends its request; if an abort already did, release the entry.
+	 */
+	spin_lock(&queue->lock);
+	req = ent->fuse_req;
+	list_del_init(&ent->list);
+	if (!req || tw.cancel)
+		fuse_uring_recycle_buffer(ent);
+	spin_unlock(&queue->lock);
+
+	if (!req) {
+		io_uring_cmd_done(cmd, -ENOTCONN, issue_flags);
+		kfree(ent);
+		if (atomic_dec_and_test(&queue->ring->queue_refs))
+			wake_up_all(&queue->ring->stop_waitq);
+		return;
+	}
+
 	if (!tw.cancel) {
-		err = fuse_uring_prepare_send(ent, ent->fuse_req, issue_flags);
+		err = fuse_uring_prepare_send(ent, req, issue_flags);
 		if (err) {
 			if (!fuse_uring_get_next_fuse_req(ent, queue,
 							  issue_flags))
@@ -1759,14 +1810,9 @@ static void fuse_uring_send_in_task(struct io_tw_req tw_req, io_tw_token_t tw)
 	} else {
 		err = -ECANCELED;
 
-		spin_lock(&queue->lock);
-		list_del_init(&ent->list);
-		fuse_uring_recycle_buffer(ent);
-		spin_unlock(&queue->lock);
-
 		io_uring_cmd_done(cmd, err, issue_flags);
 
-		fuse_uring_req_end(ent, ent->fuse_req, err, issue_flags);
+		fuse_uring_req_end(ent, req, err, issue_flags);
 		kfree(ent);
 		if (atomic_dec_and_test(&queue->ring->queue_refs))
 			wake_up_all(&queue->ring->stop_waitq);
