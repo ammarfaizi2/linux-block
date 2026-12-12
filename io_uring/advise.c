@@ -6,6 +6,7 @@
 #include <linux/mm.h>
 #include <linux/slab.h>
 #include <linux/namei.h>
+#include <linux/sched/signal.h>
 #include <linux/io_uring.h>
 
 #include <uapi/linux/fadvise.h>
@@ -57,6 +58,29 @@ int io_madvise(struct io_kiocb *req, unsigned int issue_flags)
 	WARN_ON_ONCE(issue_flags & IO_URING_F_NONBLOCK);
 
 	ret = do_madvise(current->mm, ma->addr, ma->len, ma->advice);
+	/*
+	 * MADV_GUARD_INSTALL may ask for a syscall restart through
+	 * restart_syscall(), which nothing does for us here. Retry like
+	 * process_madvise() does, and drop the TIF_SIGPENDING it set so the
+	 * next work on this worker doesn't see a signal that isn't there.
+	 */
+	if (unlikely(ret == -ERESTARTNOINTR)) {
+		struct sighand_struct *sighand;
+		unsigned long flags;
+
+		do {
+			cond_resched();
+			ret = do_madvise(current->mm, ma->addr, ma->len,
+					 ma->advice);
+		} while (ret == -ERESTARTNOINTR &&
+			 !fatal_signal_pending(current));
+
+		sighand = lock_task_sighand(current, &flags);
+		if (sighand) {
+			recalc_sigpending();
+			spin_unlock_irqrestore(&sighand->siglock, flags);
+		}
+	}
 	io_req_set_res(req, ret, 0);
 	return IOU_COMPLETE;
 #else
