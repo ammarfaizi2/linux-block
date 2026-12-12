@@ -8784,6 +8784,12 @@ __poll_t sctp_poll(struct file *file, struct socket *sock, poll_table *wait)
 	if (!skb_queue_empty_lockless(&sk->sk_receive_queue))
 		mask |= EPOLLIN | EPOLLRDNORM;
 
+	/* Without an association a one-to-one style socket has nothing to
+	 * wait for, a receive fails with -ENOTCONN.
+	 */
+	if (!sctp_style(sk, UDP) && list_empty(&sp->ep->asocs))
+		mask |= EPOLLHUP;
+
 	/* The association is either gone or not ready.  */
 	if (!sctp_style(sk, UDP) && sctp_sstate(sk, CLOSED))
 		return mask;
@@ -9163,6 +9169,14 @@ struct sk_buff *sctp_skb_recv_datagram(struct sock *sk, int flags, int *err)
 		if (sk->sk_shutdown & RCV_SHUTDOWN)
 			break;
 
+		/* Without an association nothing can arrive. Report it as
+		 * sctp_wait_for_packet() does, or a caller that doesn't wait
+		 * sees -EAGAIN for good.
+		 */
+		error = -ENOTCONN;
+		if (list_empty(&sctp_sk(sk)->ep->asocs) &&
+		    !sctp_sstate(sk, LISTENING))
+			goto no_packet;
 
 		/* User doesn't want to wait.  */
 		error = -EAGAIN;
