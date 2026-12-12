@@ -309,6 +309,12 @@ void io_uring_cmd_issue_blocking(struct io_uring_cmd *ioucmd)
 {
 	struct io_kiocb *req = cmd_to_io_kiocb(ioucmd);
 
+	/*
+	 * The command was issued before and its SQE was not copied, so the
+	 * SQ slot may hold another SQE by now. Tell the driver not to read
+	 * it again.
+	 */
+	ioucmd->flags |= IORING_URING_CMD_REISSUE;
 	io_queue_iowq(req);
 }
 
