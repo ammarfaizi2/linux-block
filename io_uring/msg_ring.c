@@ -12,6 +12,7 @@
 #include "rsrc.h"
 #include "filetable.h"
 #include "msg_ring.h"
+#include "cancel.h"
 
 /* All valid masks for MSG_RING */
 #define IORING_MSG_RING_MASK		(IORING_MSG_RING_CQE_SKIP | \
@@ -225,6 +226,21 @@ out_unlock:
 	return ret;
 }
 
+static void io_msg_fd_done(struct io_tw_req tw_req, io_tw_token_t tw)
+{
+	hlist_del_init(&tw_req.req->hash_node);
+	io_req_task_complete(tw_req, tw);
+}
+
+static void io_msg_fd_queue_done(struct io_kiocb *req, int ret)
+{
+	if (ret < 0)
+		req_set_fail(req);
+	io_req_set_res(req, ret, 0);
+	req->io_task_work.func = io_msg_fd_done;
+	io_req_task_work_add(req);
+}
+
 static void io_msg_tw_fd_complete(struct callback_head *head)
 {
 	struct io_msg *msg = container_of(head, struct io_msg, tw);
@@ -233,22 +249,49 @@ static void io_msg_tw_fd_complete(struct callback_head *head)
 
 	if (!(current->flags & PF_EXITING))
 		ret = io_msg_install_complete(req, IO_URING_F_UNLOCKED);
-	if (ret < 0)
-		req_set_fail(req);
-	io_req_queue_tw_complete(req, ret);
+	io_msg_fd_queue_done(req, ret);
 }
 
-static int io_msg_fd_remote(struct io_kiocb *req)
+static int io_msg_fd_remote(struct io_kiocb *req, unsigned int issue_flags)
 {
-	struct io_ring_ctx *ctx = req->file->private_data;
+	struct io_ring_ctx *target_ctx = req->file->private_data;
 	struct io_msg *msg = io_kiocb_to_cmd(req, struct io_msg);
-	struct task_struct *task = ctx->submitter_task;
+	struct task_struct *task = target_ctx->submitter_task;
+	struct io_ring_ctx *ctx = req->ctx;
+	int ret = IOU_ISSUE_SKIP_COMPLETE;
 
+	/*
+	 * The target task may not run its task_work for a long time, e.g.
+	 * if it is stopped. Keep the request where a cancel can find it, so
+	 * that the exit of this ring or task doesn't wait for the target.
+	 */
+	io_ring_submit_lock(ctx, issue_flags);
 	init_task_work(&msg->tw, io_msg_tw_fd_complete);
 	if (task_work_add(task, &msg->tw, TWA_SIGNAL))
-		return -EOWNERDEAD;
+		ret = -EOWNERDEAD;
+	else
+		hlist_add_head(&req->hash_node, &ctx->msg_fd_list);
+	io_ring_submit_unlock(ctx, issue_flags);
+	return ret;
+}
 
-	return IOU_ISSUE_SKIP_COMPLETE;
+static bool io_msg_fd_cancel(struct io_kiocb *req)
+{
+	struct io_ring_ctx *target_ctx = req->file->private_data;
+	struct io_msg *msg = io_kiocb_to_cmd(req, struct io_msg);
+
+	/* if it is running or has run already, it completes by itself */
+	if (!task_work_cancel(target_ctx->submitter_task, &msg->tw))
+		return false;
+	io_msg_fd_queue_done(req, -ECANCELED);
+	return true;
+}
+
+bool io_msg_fd_remove_all(struct io_ring_ctx *ctx, struct io_uring_task *tctx,
+			  bool cancel_all)
+{
+	return io_cancel_remove_all(ctx, tctx, &ctx->msg_fd_list, cancel_all,
+				    io_msg_fd_cancel);
 }
 
 static int io_msg_send_fd(struct io_kiocb *req, unsigned int issue_flags)
@@ -274,7 +317,7 @@ static int io_msg_send_fd(struct io_kiocb *req, unsigned int issue_flags)
 	}
 
 	if (io_msg_need_remote(target_ctx))
-		return io_msg_fd_remote(req);
+		return io_msg_fd_remote(req, issue_flags);
 	return io_msg_install_complete(req, issue_flags);
 }
 
