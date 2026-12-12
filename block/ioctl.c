@@ -998,6 +998,13 @@ int blkdev_uring_cmd(struct io_uring_cmd *cmd, unsigned int issue_flags)
 	bic->res = 0;
 	bic->nowait = issue_flags & IO_URING_F_NONBLOCK;
 
+	/*
+	 * A device without REQ_NOWAIT support fails such bios with
+	 * -EOPNOTSUPP, so issue the command from a blocking context.
+	 */
+	if (bic->nowait && !bdev_nowait(I_BDEV(cmd->file->f_mapping->host)))
+		return -EAGAIN;
+
 	switch (cmd_op) {
 	case BLOCK_URING_CMD_DISCARD:
 		return blkdev_cmd_discard(cmd);
