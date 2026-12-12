@@ -329,6 +329,12 @@ void sctp_association_free(struct sctp_association *asoc)
 		 */
 		if (sctp_style(sk, TCP) && sctp_sstate(sk, LISTENING))
 			sk_acceptq_removed(sk);
+		/* sctp_poll() reports a one-to-one style socket without an
+		 * association as hung up. The state change that woke its
+		 * waiters came before the unlink, wake them again.
+		 */
+		else if (!sctp_style(sk, UDP) && list_empty(&asoc->ep->asocs))
+			sk->sk_state_change(sk);
 	}
 
 	/* Mark as dead, so other users can know this structure is
