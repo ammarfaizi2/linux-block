@@ -50,9 +50,9 @@ void io_tx_ubuf_complete(struct sk_buff *skb, struct ubuf_info *uarg,
 	unsigned tw_flags;
 
 	if (nd->zc_report) {
-		if (success && !nd->zc_used && skb)
+		if (success && !READ_ONCE(nd->zc_used) && skb)
 			WRITE_ONCE(nd->zc_used, true);
-		else if (!success && !nd->zc_copied)
+		else if (!success && !READ_ONCE(nd->zc_copied))
 			WRITE_ONCE(nd->zc_copied, true);
 	}
 
