@@ -342,8 +342,13 @@ static int virtio_transport_send_pkt_info(struct vsock_sock *vsk,
 		 * handling from 'tcp_sendmsg_locked()'.
 		 */
 		if (info->msg->msg_ubuf) {
-			uarg = info->msg->msg_ubuf;
 			can_zcopy = virtio_transport_can_zcopy(t_ops, info, pkt_len);
+			/* As in tcp_sendmsg_locked(), only data sent in
+			 * zerocopy mode takes the caller's ubuf_info, its
+			 * completion reports that zerocopy was used.
+			 */
+			if (can_zcopy)
+				uarg = info->msg->msg_ubuf;
 		} else if (sock_flag(sk_vsock(vsk), SOCK_ZEROCOPY)) {
 			uarg = msg_zerocopy_realloc(sk_vsock(vsk), pkt_len,
 						    NULL, false);
