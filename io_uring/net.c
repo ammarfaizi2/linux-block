@@ -1716,8 +1716,17 @@ void io_sendrecv_fail(struct io_kiocb *req)
 		req->cqe.res = sr->done_io;
 
 	if ((req->flags & REQ_F_NEED_CLEANUP) &&
-	    (req->opcode == IORING_OP_SEND_ZC || req->opcode == IORING_OP_SENDMSG_ZC))
-		req->cqe.flags |= IORING_CQE_F_MORE;
+	    (req->opcode == IORING_OP_SEND_ZC || req->opcode == IORING_OP_SENDMSG_ZC)) {
+		/*
+		 * The notification is posted iff the CQE has F_MORE. A request
+		 * failed with its link and told to skip its CQE was never
+		 * issued, so skip the notification as well.
+		 */
+		if (req->flags & REQ_F_CQE_SKIP)
+			sr->notif->flags |= REQ_F_CQE_SKIP;
+		else
+			req->cqe.flags |= IORING_CQE_F_MORE;
+	}
 }
 
 #define ACCEPT_FLAGS	(IORING_ACCEPT_MULTISHOT | IORING_ACCEPT_DONTWAIT | \
