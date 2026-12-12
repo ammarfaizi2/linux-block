@@ -480,6 +480,9 @@ struct io_ring_ctx {
 
 	struct hlist_head	waitid_list;
 
+	/* MSG_RING SEND_FD requests queued as task_work on another task */
+	struct hlist_head	msg_fd_list;
+
 #ifdef CONFIG_FUTEX
 	struct hlist_head	futex_list;
 	struct io_alloc_cache	futex_cache;
