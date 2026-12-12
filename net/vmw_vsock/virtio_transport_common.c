@@ -988,6 +988,16 @@ virtio_transport_seqpacket_enqueue(struct vsock_sock *vsk,
 		return -EMSGSIZE;
 	}
 
+	/* The part of a record that went out can't be taken back, and the
+	 * caller is only told about the whole record. If it can't wait for
+	 * credit, fail before sending anything, not in the middle.
+	 */
+	if ((msg->msg_flags & MSG_DONTWAIT) &&
+	    virtio_transport_has_space(vvs) < (s64)len) {
+		spin_unlock_bh(&vvs->tx_lock);
+		return -EAGAIN;
+	}
+
 	spin_unlock_bh(&vvs->tx_lock);
 
 	return virtio_transport_stream_enqueue(vsk, msg, len);
