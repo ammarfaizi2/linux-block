@@ -677,12 +677,12 @@ static int fuse_uring_out_header_has_err(struct fuse_out_header *oh,
 		goto err;
 	}
 
-	/*
-	 * Is it an interrupt reply ID?
-	 * XXX: Not supported through fuse-io-uring yet, it should not even
-	 *      find the request - should not happen.
-	 */
-	WARN_ON_ONCE(oh->unique & FUSE_INT_REQ_BIT);
+	/* Is it an interrupt reply ID? Not supported through fuse-io-uring */
+	err = -EINVAL;
+	if (oh->unique & FUSE_INT_REQ_BIT) {
+		pr_warn_once("interrupt reply through fuse-io-uring not supported\n");
+		goto err;
+	}
 
 	err = 0;
 err:
