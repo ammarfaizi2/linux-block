@@ -197,6 +197,20 @@ unsigned long shstk_alloc_thread_stack(struct task_struct *tsk, u64 clone_flags,
 		return 0;
 
 	/*
+	 * Kernel threads and user workers (io_uring, vhost) never run in
+	 * user mode, and fpu_clone() gives them a clean FPU state with the
+	 * shadow stack disabled. Don't map a shadow stack for them, and
+	 * drop the features copied from the parent so that ptrace, core
+	 * dumps and the exit path don't take them for shadow stack users.
+	 */
+	if (tsk->flags & (PF_KTHREAD | PF_USER_WORKER)) {
+		memset(shstk, 0, sizeof(*shstk));
+		tsk->thread.features = 0;
+		tsk->thread.features_locked = 0;
+		return 0;
+	}
+
+	/*
 	 * For CLONE_VFORK the child will share the parents shadow stack.
 	 * Make sure to clear the internal tracking of the thread shadow
 	 * stack so the freeing logic run for child knows to leave it alone.
