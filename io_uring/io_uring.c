@@ -1578,7 +1578,13 @@ static int io_issue_sqe(struct io_kiocb *req, unsigned int issue_flags)
 	if (ret == IOU_ISSUE_SKIP_COMPLETE) {
 		ret = 0;
 
-		if (req->flags & REQ_F_IOPOLL)
+		/*
+		 * The request may belong to a timer, a wakeup or another
+		 * task by now, don't look at its flags unless it can be
+		 * an iopoll request.
+		 */
+		if ((req->ctx->flags & IORING_SETUP_IOPOLL) &&
+		    (req->flags & REQ_F_IOPOLL))
 			io_iopoll_req_issued(req, issue_flags);
 	}
 	if (unlikely(ret <= -ERESTARTSYS))
