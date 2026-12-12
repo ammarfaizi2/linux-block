@@ -197,7 +197,11 @@ static void io_futex_wakev_fn(struct wake_q_head *wake_q, struct futex_q *q)
 	if (unlikely(!__futex_wake_mark(q)))
 		return;
 
-	io_req_set_res(req, 0, 0);
+	/*
+	 * Don't touch the result: it is the index of the woken futex, which
+	 * io_futexv_complete() looks up, or which the issue side has set
+	 * already if this wake came in while the futexes were being queued.
+	 */
 	req->io_task_work.func = io_futexv_complete;
 	__io_req_task_work_add(req, IOU_F_TWQ_IN_WAKE);
 }
