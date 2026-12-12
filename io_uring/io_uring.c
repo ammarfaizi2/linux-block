@@ -496,6 +496,16 @@ unsigned io_linked_nr(struct io_kiocb *req)
 	return nr;
 }
 
+/*
+ * Requests a drain waits for. Pending SEND_ZC notifications are requests
+ * too, but they complete only once the network stack is done with the data,
+ * and a zero copy send allocates its own in prep, before it is deferred.
+ */
+static unsigned int io_drain_nr_alive(struct io_ring_ctx *ctx)
+{
+	return ctx->nr_req_allocated - ctx->nr_notifs;
+}
+
 static __cold noinline bool io_queue_deferred(struct io_ring_ctx *ctx)
 {
 	bool drain_seen = false, first = true, drain_queued = false;
@@ -503,7 +513,7 @@ static __cold noinline bool io_queue_deferred(struct io_ring_ctx *ctx)
 	lockdep_assert_held(&ctx->uring_lock);
 	__io_req_caches_free(ctx);
 	/* nothing outside of ->defer_list is alive */
-	if (ctx->nr_req_allocated == ctx->nr_drained)
+	if (io_drain_nr_alive(ctx) == ctx->nr_drained)
 		ctx->drain_req = NULL;
 
 	while (!list_empty(&ctx->defer_list)) {
@@ -511,7 +521,7 @@ static __cold noinline bool io_queue_deferred(struct io_ring_ctx *ctx)
 						struct io_defer_entry, list);
 
 		drain_seen |= de->req->flags & REQ_F_IO_DRAIN;
-		if ((drain_seen || first) && ctx->nr_req_allocated != ctx->nr_drained)
+		if ((drain_seen || first) && io_drain_nr_alive(ctx) != ctx->nr_drained)
 			return drain_queued;
 
 		list_del_init(&de->list);
