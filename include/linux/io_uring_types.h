@@ -159,6 +159,8 @@ struct io_uring_task {
 	atomic_t			inflight_tracked;
 	/* SEND_ZC notifications this task allocated that are still pending */
 	atomic_t			nr_notifs;
+	/* has used a ring with IORING_SETUP_IOPOLL, see io_uring_reap_tctx() */
+	bool				uses_iopoll;
 	struct percpu_counter		inflight;
 
 	/* drains ->task_list once the task can no longer run task_work */

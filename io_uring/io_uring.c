@@ -1375,11 +1375,8 @@ void __io_submit_flush_completions(struct io_ring_ctx *ctx)
  * We can't just wait for polled events to come to us, we have to actively
  * find and complete them.
  */
-__cold void io_iopoll_try_reap_events(struct io_ring_ctx *ctx)
+static __cold void io_iopoll_reap(struct io_ring_ctx *ctx)
 {
-	if (!(ctx->flags & IORING_SETUP_IOPOLL))
-		return;
-
 	mutex_lock(&ctx->uring_lock);
 	while (!list_empty(&ctx->iopoll_list)) {
 		/* let it sleep and repeat later if can't complete a request */
@@ -1397,9 +1394,43 @@ __cold void io_iopoll_try_reap_events(struct io_ring_ctx *ctx)
 		}
 	}
 	mutex_unlock(&ctx->uring_lock);
+}
+
+__cold void io_iopoll_try_reap_events(struct io_ring_ctx *ctx)
+{
+	if (!(ctx->flags & IORING_SETUP_IOPOLL))
+		return;
+
+	io_iopoll_reap(ctx);
 
 	if (ctx->flags & IORING_SETUP_DEFER_TASKRUN)
 		io_cancel_local_task_work(ctx);
+}
+
+/*
+ * Reap what has completed on the polled rings of a task that exits, and cancel
+ * nothing. Returns false if the task has no such ring.
+ */
+__cold bool io_uring_reap_tctx(struct io_uring_task *tctx)
+{
+	struct io_tctx_node *node;
+	unsigned long index;
+	bool polled = false;
+
+	/* the walk isn't cheap, the address of a ring is a sparse index */
+	if (!tctx->uses_iopoll)
+		return false;
+
+	xa_for_each(&tctx->xa, index, node) {
+		struct io_ring_ctx *ctx = node->ctx;
+
+		/* SQPOLL thread does its own polling */
+		if (!(ctx->flags & IORING_SETUP_IOPOLL) || ctx->sq_data)
+			continue;
+		io_iopoll_reap(ctx);
+		polled = true;
+	}
+	return polled;
 }
 
 static int io_iopoll_check(struct io_ring_ctx *ctx, unsigned int min_events)

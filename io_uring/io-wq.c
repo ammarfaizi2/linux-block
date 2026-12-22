@@ -1504,9 +1504,10 @@ static void io_wq_show_stuck_workers(struct io_wq *wq)
 
 /*
  * Workers finish the bounded work that is queued before they exit, and cancel
- * the rest. May be called more than once.
+ * the rest. May be called more than once. With @tctx, the polled rings of the
+ * task are reaped meanwhile.
  */
-void io_wq_exit_workers(struct io_wq *wq)
+void io_wq_exit_workers(struct io_wq *wq, struct io_uring_task *tctx)
 {
 	unsigned long timeout, warn_timeout;
 
@@ -1535,6 +1536,13 @@ void io_wq_exit_workers(struct io_wq *wq)
 		timeout = MAX_SCHEDULE_TIMEOUT;
 	warn_timeout = jiffies + IO_URING_EXIT_WAIT_MAX;
 	do {
+		/*
+		 * Polled requests don't complete until somebody polls for them,
+		 * and a worker may be waiting for a tag that one of them holds.
+		 * The task that would poll is waiting right here.
+		 */
+		if (tctx && io_uring_reap_tctx(tctx))
+			timeout = 1;
 		if (wait_for_completion_timeout(&wq->worker_done, timeout))
 			break;
 		if (time_after(jiffies, warn_timeout))
@@ -1566,7 +1574,7 @@ void io_wq_put_and_exit(struct io_wq *wq)
 {
 	WARN_ON_ONCE(!test_bit(IO_WQ_BIT_EXIT, &wq->state));
 
-	io_wq_exit_workers(wq);
+	io_wq_exit_workers(wq, NULL);
 	io_wq_destroy(wq);
 }
 

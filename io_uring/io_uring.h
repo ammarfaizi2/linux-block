@@ -218,6 +218,7 @@ int io_poll_issue(struct io_kiocb *req, io_tw_token_t tw);
 int io_submit_sqes(struct io_ring_ctx *ctx, unsigned int nr);
 int io_do_iopoll(struct io_ring_ctx *ctx, bool force_nonspin);
 __cold void io_iopoll_try_reap_events(struct io_ring_ctx *ctx);
+__cold bool io_uring_reap_tctx(struct io_uring_task *tctx);
 void __io_submit_flush_completions(struct io_ring_ctx *ctx);
 
 bool io_wq_put_work(struct io_wq_work *work, struct io_wq_work **linked);

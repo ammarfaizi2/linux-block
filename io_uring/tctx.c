@@ -136,6 +136,8 @@ static int io_tctx_install_node(struct io_ring_ctx *ctx,
 		kfree(node);
 		return ret;
 	}
+	if (ctx->flags & IORING_SETUP_IOPOLL)
+		tctx->uses_iopoll = true;
 
 	mutex_lock(&ctx->tctx_lock);
 	list_add(&node->ctx_node, &ctx->tctx_list);
@@ -250,6 +252,17 @@ __cold void io_uring_clean_tctx(struct io_uring_task *tctx)
 	struct io_wq *wq = tctx->io_wq;
 	struct io_tctx_node *node;
 	unsigned long index;
+
+	/*
+	 * The nodes are needed to find the rings that must be polled while the
+	 * workers exit. No other task may keep them for that long: exit work of
+	 * a closed ring waits until its nodes are gone.
+	 */
+	if (wq && io_uring_reap_tctx(tctx)) {
+		io_wq_exit_workers(wq, tctx);
+		/* the reaped requests of this task have returned their refs */
+		io_uring_drop_tctx_refs(current);
+	}
 
 	xa_for_each(&tctx->xa, index, node) {
 		io_uring_del_tctx_node(index);
