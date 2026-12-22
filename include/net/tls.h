@@ -195,6 +195,10 @@ enum tls_context_flags {
 	 * tls_dev_del call in tls_device_down if it happens simultaneously.
 	 */
 	TLS_RX_DEV_CLOSED = 2,
+	/* A non-blocking sender found tx_lock taken. Set under the socket
+	 * lock, cleared by tls_tx_unlock().
+	 */
+	TLS_TX_LOCK_CONTENDED = 3,
 };
 
 struct cipher_context {

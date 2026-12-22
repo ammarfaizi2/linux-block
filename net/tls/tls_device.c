@@ -572,8 +572,9 @@ int tls_device_sendmsg(struct sock *sk, struct msghdr *msg, size_t size)
 	if (!tls_ctx->zerocopy_sendfile)
 		msg->msg_flags &= ~MSG_SPLICE_PAGES;
 
-	mutex_lock(&tls_ctx->tx_lock);
-	lock_sock(sk);
+	rc = tls_tx_lock(sk, tls_ctx, msg->msg_flags);
+	if (rc)
+		return rc;
 
 	if (unlikely(msg->msg_controllen)) {
 		rc = tls_process_cmsg(sk, msg, &record_type);
@@ -585,8 +586,7 @@ int tls_device_sendmsg(struct sock *sk, struct msghdr *msg, size_t size)
 			   record_type);
 
 out:
-	release_sock(sk);
-	mutex_unlock(&tls_ctx->tx_lock);
+	tls_tx_unlock(sk, tls_ctx, msg->msg_flags);
 	return rc;
 }
 
@@ -609,8 +609,7 @@ void tls_device_splice_eof(struct socket *sock)
 		tls_push_data(sk, &iter, 0, 0, TLS_RECORD_TYPE_DATA);
 	}
 
-	release_sock(sk);
-	mutex_unlock(&tls_ctx->tx_lock);
+	tls_tx_unlock(sk, tls_ctx, 0);
 }
 
 struct tls_record_info *tls_get_record(struct tls_offload_context_tx *context,
