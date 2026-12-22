@@ -1063,7 +1063,7 @@ static int io_uring_register_send_msg_ring(void __user *arg, unsigned int nr_arg
 			struct io_bpf_filter __rcu **filters =
 				restrictions->bpf_filters->filters;
 
-			ret = io_uring_run_bpf_filters(filters, &req);
+			ret = io_uring_run_bpf_filters(filters, &req, sqe.flags);
 			if (ret)
 				return ret;
 		}

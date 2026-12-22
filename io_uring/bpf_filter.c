@@ -24,12 +24,12 @@ struct io_bpf_filter {
 static const struct io_bpf_filter dummy_filter;
 
 static void io_uring_populate_bpf_ctx(struct io_uring_bpf_ctx *bctx,
-				      struct io_kiocb *req)
+				      struct io_kiocb *req, u8 sqe_flags)
 {
 	const struct io_issue_def *def = &io_issue_defs[req->opcode];
 
 	bctx->opcode = req->opcode;
-	bctx->sqe_flags = (__force int) req->flags & SQE_VALID_FLAGS;
+	bctx->sqe_flags = sqe_flags;
 	bctx->user_data = req->cqe.user_data;
 	/* clear residual, anything from pdu_size and below */
 	memset((void *) bctx + offsetof(struct io_uring_bpf_ctx, pdu_size), 0,
@@ -55,7 +55,7 @@ static void io_uring_populate_bpf_ctx(struct io_uring_bpf_ctx *bctx,
  * request, and -EACCES when a request is denied.
  */
 int __io_uring_run_bpf_filters(struct io_bpf_filter __rcu **filters,
-			       struct io_kiocb *req)
+			       struct io_kiocb *req, u8 sqe_flags)
 {
 	struct io_bpf_filter *filter;
 	struct io_uring_bpf_ctx bpf_ctx;
@@ -76,7 +76,7 @@ int __io_uring_run_bpf_filters(struct io_bpf_filter __rcu **filters,
 	else if (filter == &dummy_filter)
 		return -EACCES;
 
-	io_uring_populate_bpf_ctx(&bpf_ctx, req);
+	io_uring_populate_bpf_ctx(&bpf_ctx, req, sqe_flags);
 
 	/*
 	 * Iterate registered filters. The opcode is allowed IFF all filters
