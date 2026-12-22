@@ -874,7 +874,8 @@ static void io_waitid_cb(struct io_tw_req tw_req, io_tw_token_t tw)
 		}
 	}
 
-	io_waitid_complete(req, ret, 0);
+	/* 0 if this was the first look at the children */
+	io_waitid_complete(req, io_waitid_no_child(req, ret), 0);
 	io_req_task_complete(tw_req, tw);
 }
 
@@ -1064,8 +1065,14 @@ int io_waitid(struct io_kiocb *req, unsigned int issue_flags)
 	 */
 	atomic_set(&iw->refs, 1);
 
-	/* multishot is driven from task_work, CQEs can't be posted from io-wq */
-	if (iw->flags & IORING_WAITID_MULTISHOT) {
+	/*
+	 * Multishot is driven from task_work, CQEs can't be posted from io-wq.
+	 * __WNOTHREAD asks for the children of the submitting task only, and
+	 * __do_wait() looks at those of current. A worker has none, so leave
+	 * that to task_work as well.
+	 */
+	if ((iw->flags & IORING_WAITID_MULTISHOT) ||
+	    ((iw->options & __WNOTHREAD) && (issue_flags & IO_URING_F_IOWQ))) {
 		io_ring_submit_lock(ctx, issue_flags);
 		hlist_add_head(&req->hash_node, &ctx->waitid_list);
 		init_waitqueue_func_entry(&iwa->wo.child_wait, io_waitid_wait);
