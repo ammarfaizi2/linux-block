@@ -280,7 +280,8 @@ static void io_release_area_mem(struct io_zcrx_mem *mem)
 	if (mem->is_dmabuf) {
 		io_release_dmabuf(mem);
 	} else if (mem->pages) {
-		unpin_user_pages(mem->pages, mem->nr_folios);
+		/* the page tables don't know about the received data */
+		unpin_user_pages_dirty_lock(mem->pages, mem->nr_folios, true);
 		sg_free_table(mem->sgt);
 		kvfree(mem->pages);
 	}
