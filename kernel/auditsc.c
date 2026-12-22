@@ -1914,6 +1914,14 @@ void __audit_uring_exit(int success, long code)
 {
 	struct audit_context *ctx = audit_context();
 
+	/*
+	 * The entry side does nothing while auditing is off, and it may have
+	 * been turned on since. As with a system call, there is nothing to log
+	 * for an operation that started before that.
+	 */
+	if (ctx->context == AUDIT_CTX_UNUSED)
+		return;
+
 	if (ctx->dummy) {
 		if (ctx->context != AUDIT_CTX_URING)
 			return;
