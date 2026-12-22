@@ -83,11 +83,15 @@ static int __io_run_loop(struct io_ring_ctx *ctx)
 		else
 			nr_wait = 0;
 
-		if (task_work_pending(current)) {
-			mutex_unlock(&ctx->uring_lock);
-			io_run_task_work();
-			mutex_lock(&ctx->uring_lock);
-		}
+		/*
+		 * A program may poll and never wait. Let go of the lock for
+		 * others that need it, like io-wq. Also don't depend on
+		 * pending task_work: TIF_NOTIFY_SIGNAL can be left set without
+		 * any, and nothing sleeps until io_run_task_work() clears it.
+		 */
+		mutex_unlock(&ctx->uring_lock);
+		io_run_task_work();
+		mutex_lock(&ctx->uring_lock);
 		if (unlikely(task_sigpending(current)))
 			return -EINTR;
 		io_run_local_work_locked(ctx, nr_wait);
