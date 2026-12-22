@@ -111,8 +111,9 @@ void io_free_region(struct user_struct *user, struct io_mapped_region *mr)
 		if (mr->flags & IO_REGION_F_SINGLE_REF)
 			nr_refs = 1;
 
+		/* the page tables don't know about what the kernel wrote */
 		if (mr->flags & IO_REGION_F_USER_PROVIDED)
-			unpin_user_pages(mr->pages, nr_refs);
+			unpin_user_pages_dirty_lock(mr->pages, nr_refs, true);
 		else
 			release_pages(mr->pages, nr_refs);
 
