@@ -2644,6 +2644,22 @@ static __cold unsigned int io_ring_ctx_inflight(struct io_ring_ctx *ctx)
 }
 
 /*
+ * Is it something else than zero-copy notifications that keeps the ring? Those
+ * stay for as long as the peer of the socket doesn't read, there is nothing
+ * wrong with that.
+ */
+static __cold bool io_ring_exit_stuck(struct io_ring_ctx *ctx)
+{
+	/* the last round of cancelations did it */
+	if (percpu_ref_is_zero(&ctx->refs))
+		return false;
+
+	guard(mutex)(&ctx->uring_lock);
+	__io_req_caches_free(ctx);
+	return !ctx->nr_notifs || ctx->nr_req_allocated != ctx->nr_notifs;
+}
+
+/*
  * Run task_work completions for current. Only do so if the io_uring callback
  * itself can get pruned first, otherwise we risk recursing.
  */
@@ -2724,7 +2740,8 @@ static __cold void io_ring_exit_work(struct work_struct *work)
 	do {
 		io_ring_ctx_cancel(ctx);
 
-		if (WARN_ON_ONCE(time_after(jiffies, timeout))) {
+		if (time_after(jiffies, timeout)) {
+			WARN_ON_ONCE(io_ring_exit_stuck(ctx));
 			/* there is little hope left, don't run it too often */
 			interval = HZ * 60;
 		}
@@ -2740,6 +2757,9 @@ static __cold void io_ring_exit_work(struct work_struct *work)
 		 * on stuck tasks if that is enabled.
 		 */
 	} while (!wait_for_completion_interruptible_timeout(&ctx->ref_comp, interval));
+
+	/* the wait for the requests may have used it up */
+	timeout = jiffies + IO_URING_EXIT_WAIT_MAX;
 
 	init_completion(&exit.completion);
 	init_task_work(&exit.task_work, io_tctx_exit_cb);
