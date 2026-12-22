@@ -950,8 +950,12 @@ static struct task_struct *dup_task_struct(struct task_struct *orig, int node)
 #ifdef CONFIG_STACKPROTECTOR
 	tsk->stack_canary = get_random_canary();
 #endif
-	if (orig->cpus_ptr == &orig->cpus_mask)
-		tsk->cpus_ptr = &tsk->cpus_mask;
+	/*
+	 * An io_uring worker can be created with migration disabled, by a BPF
+	 * program that submits requests. The child is in no such section.
+	 */
+	tsk->cpus_ptr = &tsk->cpus_mask;
+	tsk->migration_disabled = 0;
 	dup_user_cpus_ptr(tsk, orig, node);
 
 	/*
