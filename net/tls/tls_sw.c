@@ -1845,6 +1845,15 @@ static void tls_rx_reader_release(struct sock *sk, struct tls_sw_context_rx *ctx
 			ctx->reader_contended = 0;
 
 		WARN_ON_ONCE(!ctx->reader_present);
+
+		/* Non-blocking readers got -EAGAIN meanwhile and wait for an
+		 * event, which may be edge triggered. What this reader leaves
+		 * behind has been reported before it was their turn: data, an
+		 * error, or the end of the stream. Report it again.
+		 */
+		if (tls_sw_sock_is_readable(sk) || READ_ONCE(sk->sk_err) ||
+		    sk->sk_shutdown & RCV_SHUTDOWN)
+			ctx->saved_data_ready(sk);
 	}
 
 	WRITE_ONCE(ctx->reader_present, 0);
