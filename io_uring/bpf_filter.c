@@ -14,8 +14,17 @@
 #include "net.h"
 #include "openclose.h"
 
+/*
+ * Limit what is run for a request, which nothing can interrupt. Same limit
+ * and penalty for each filter as for seccomp, see MAX_INSNS_PER_PATH there.
+ */
+#define IO_BPF_MAX_INSNS	((1U << 18) / sizeof(struct sock_filter))
+#define IO_BPF_FILTER_PENALTY	4
+
 struct io_bpf_filter {
 	refcount_t		refs;
+	/* instructions of this filter and all that follow it */
+	unsigned int		nr_insns;
 	struct bpf_prog		*prog;
 	struct io_bpf_filter	*next;
 };
@@ -409,6 +418,19 @@ int io_register_bpf_filter(struct io_restriction *res,
 	}
 	refcount_set(&filter->refs, 1);
 	filter->prog = prog;
+	filter->nr_insns = prog->len + IO_BPF_FILTER_PENALTY;
+
+	/* Only we add filters to this set, no need for the lock to look */
+	scoped_guard(rcu) {
+		old_filter = rcu_dereference(filters->filters[reg.filter.opcode]);
+		if (old_filter)
+			filter->nr_insns += old_filter->nr_insns;
+	}
+	if (filter->nr_insns > IO_BPF_MAX_INSNS) {
+		kfree(filter);
+		ret = -ENOMEM;
+		goto err;
+	}
 
 	/*
 	 * Success - install the new filter set now. If we did COW, put
