@@ -1983,6 +1983,12 @@ int io_connect(struct io_kiocb *req, unsigned int issue_flags)
 			 * with -EAGAIN, like connect(2) does.
 			 */
 			goto out;
+		} else {
+			/*
+			 * Go straight to io-wq and have connect sleep, rather
+			 * than bounce N times. This keeps it discoverable too.
+			 */
+			io_req_set_flags(req, REQ_F_NO_APOLL);
 		}
 		return -EAGAIN;
 	}
