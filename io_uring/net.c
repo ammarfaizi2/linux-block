@@ -5,6 +5,7 @@
 #include <linux/slab.h>
 #include <linux/net.h>
 #include <linux/un.h>
+#include <linux/audit.h>
 #include <linux/compat.h>
 #include <net/compat.h>
 #include <net/ipv6.h>
@@ -676,6 +677,16 @@ finish:
 	return true;
 }
 
+/*
+ * The address was copied, and recorded for audit, when the request was
+ * prepared. Audit logs the issue, which can be in another thread, or after
+ * that of another request with an address. Record it again there.
+ */
+static int io_audit_sockaddr(struct sockaddr_storage *addr, int addr_len)
+{
+	return addr_len ? audit_sockaddr(addr_len, addr) : 0;
+}
+
 int io_sendmsg(struct io_kiocb *req, unsigned int issue_flags)
 {
 	struct io_sr_msg *sr = io_kiocb_to_cmd(req, struct io_sr_msg);
@@ -693,6 +704,12 @@ int io_sendmsg(struct io_kiocb *req, unsigned int issue_flags)
 	if (!(req->flags & REQ_F_POLLED) &&
 	    (sr->flags & IORING_RECVSEND_POLL_FIRST))
 		return -EAGAIN;
+
+	if (kmsg->msg.msg_name) {
+		ret = io_audit_sockaddr(kmsg->msg.msg_name, kmsg->msg.msg_namelen);
+		if (unlikely(ret))
+			return ret;
+	}
 
 	flags = sr->msg_flags;
 	if (issue_flags & IO_URING_F_NONBLOCK)
@@ -1797,6 +1814,13 @@ int io_sendmsg_zc(struct io_kiocb *req, unsigned int issue_flags)
 	    (sr->flags & IORING_RECVSEND_POLL_FIRST))
 		return -EAGAIN;
 
+	/* SEND_ZC isn't audited */
+	if (req->opcode == IORING_OP_SENDMSG_ZC && kmsg->msg.msg_name) {
+		ret = io_audit_sockaddr(kmsg->msg.msg_name, kmsg->msg.msg_namelen);
+		if (unlikely(ret))
+			return ret;
+	}
+
 	if (req->flags & REQ_F_IMPORT_BUFFER) {
 		ret = io_send_zc_import(req, kmsg, issue_flags);
 		if (unlikely(ret))
@@ -2122,6 +2146,10 @@ int io_connect(struct io_kiocb *req, unsigned int issue_flags)
 	int ret;
 	bool force_nonblock = issue_flags & IO_URING_F_NONBLOCK;
 
+	ret = io_audit_sockaddr(addr, connect->addr_len);
+	if (unlikely(ret))
+		return ret;
+
 	if (connect->in_progress) {
 		struct poll_table_struct pt = { ._key = EPOLLERR };
 
@@ -2244,6 +2272,10 @@ int io_bind(struct io_kiocb *req, unsigned int issue_flags)
 	sock = sock_from_file(req->file);
 	if (unlikely(!sock))
 		return -ENOTSOCK;
+
+	ret = io_audit_sockaddr(addr, bind->addr_len);
+	if (unlikely(ret))
+		return ret;
 
 	ret = __sys_bind_socket(sock, addr, bind->addr_len);
 	io_req_set_res(req, ret, 0);
