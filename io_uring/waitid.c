@@ -377,6 +377,20 @@ static u32 io_waitid_fill_cqe32(struct io_kiocb *req,
 	return 0;
 }
 
+/*
+ * A non-blocking pidfd implies WNOHANG. If there is nothing to report then,
+ * waitid(2) returns 0 only if the caller has asked for WNOHANG as well.
+ */
+static int io_waitid_no_child(struct io_kiocb *req, int ret)
+{
+	struct io_waitid *iw = io_kiocb_to_cmd(req, struct io_waitid);
+	struct io_waitid_async *iwa = req->async_data;
+
+	if (!ret && !(iw->options & WNOHANG) && (iwa->wo.wo_flags & WNOHANG))
+		return -EAGAIN;
+	return ret;
+}
+
 static int io_waitid_finish(struct io_kiocb *req, int ret, u32 *cflags)
 {
 	struct io_waitid *iw = io_kiocb_to_cmd(req, struct io_waitid);
@@ -756,9 +770,7 @@ static int io_waitid_mshot(struct io_kiocb *req, int *res, u32 *cflags)
 		if (ret == IO_WAITID_ONE_NONE) {
 			if (*res == -ERESTARTSYS)
 				return IO_WAITID_MSHOT_ARMED;
-			/* a non-blocking pidfd implies WNOHANG, as in io_waitid() */
-			if (!*res && !(iw->options & WNOHANG))
-				*res = -EAGAIN;
+			*res = io_waitid_no_child(req, *res);
 			return IO_WAITID_MSHOT_DONE;
 		}
 	} while (!need_resched());
@@ -1111,10 +1123,7 @@ int io_waitid(struct io_kiocb *req, unsigned int issue_flags)
 
 	hlist_del_init(&req->hash_node);
 	io_waitid_remove_wq(req);
-	/* a non-blocking pidfd implies WNOHANG, report it as waitid(2) does */
-	if (!ret && !(iw->options & WNOHANG) && (iwa->wo.wo_flags & WNOHANG))
-		ret = -EAGAIN;
-	ret = io_waitid_finish(req, ret, &cflags);
+	ret = io_waitid_finish(req, io_waitid_no_child(req, ret), &cflags);
 
 	io_ring_submit_unlock(ctx, issue_flags);
 done:
