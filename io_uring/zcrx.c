@@ -347,6 +347,22 @@ static void io_zcrx_unmap_areas(struct io_zcrx_ifq *ifq)
 		__io_zcrx_unmap_area(ifq, ifq->areas[area_idx]);
 }
 
+/*
+ * No new page pools from here on. If restarting the queue failed, the device
+ * goes on with the old one, and the areas stay mapped until the driver
+ * destroys it.
+ */
+static void zcrx_queue_closed(struct io_zcrx_ifq *ifq)
+{
+	lockdep_assert_held(&ifq->pp_lock);
+
+	if (ifq->queue_closed)
+		return;
+	ifq->queue_closed = true;
+	if (refcount_dec_and_test(&ifq->map_refs))
+		io_zcrx_unmap_areas(ifq);
+}
+
 static void zcrx_sync_for_device(struct page_pool *pp, struct io_zcrx_ifq *zcrx,
 				 netmem_ref *netmems, unsigned nr)
 {
@@ -613,6 +629,7 @@ static struct io_zcrx_ifq *io_zcrx_ifq_alloc(struct io_ring_ctx *ctx)
 	mutex_init(&ifq->pp_lock);
 	refcount_set(&ifq->refs, 1);
 	refcount_set(&ifq->user_refs, 1);
+	refcount_set(&ifq->map_refs, 1);
 	return ifq;
 }
 
@@ -647,7 +664,7 @@ static void io_close_queue(struct io_zcrx_ifq *ifq)
 			netif_mp_close_rxq(netdev, ifq->if_rxq, &p);
 
 		scoped_guard(mutex, &ifq->pp_lock)
-			io_zcrx_unmap_areas(ifq);
+			zcrx_queue_closed(ifq);
 		netdev_unlock(netdev);
 		netdev_put(netdev, &netdev_tracker);
 	}
@@ -1430,8 +1447,19 @@ static int io_pp_zc_init(struct page_pool *pp)
 		pp->dma_sync_for_cpu = false;
 		pp->dma_sync = false;
 	}
+	refcount_inc(&ifq->map_refs);
 	refcount_inc(&ifq->refs);
 	return 0;
+}
+
+static void io_pp_zc_detach(struct page_pool *pp)
+{
+	struct io_zcrx_ifq *ifq = io_pp_to_ifq(pp);
+
+	if (refcount_dec_and_mutex_lock(&ifq->map_refs, &ifq->pp_lock)) {
+		io_zcrx_unmap_areas(ifq);
+		mutex_unlock(&ifq->pp_lock);
+	}
 }
 
 static void io_pp_zc_destroy(struct page_pool *pp)
@@ -1468,7 +1496,7 @@ static void io_pp_uninstall(void *mp_priv, struct netdev_rx_queue *rxq)
 	struct io_zcrx_ifq *ifq = mp_priv;
 
 	guard(mutex)(&ifq->pp_lock);
-	io_zcrx_unmap_areas(ifq);
+	zcrx_queue_closed(ifq);
 	io_zcrx_drop_netdev(ifq);
 
 	p->mp_ops = NULL;
@@ -1479,6 +1507,7 @@ static const struct memory_provider_ops io_uring_pp_zc_ops = {
 	.alloc_netmems		= io_pp_zc_alloc_netmems,
 	.release_netmem		= io_pp_zc_release_netmem,
 	.init			= io_pp_zc_init,
+	.detach			= io_pp_zc_detach,
 	.destroy		= io_pp_zc_destroy,
 	.nl_fill		= io_pp_nl_fill,
 	.uninstall		= io_pp_uninstall,
