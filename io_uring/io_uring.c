@@ -1595,9 +1595,9 @@ static __cold void io_drain_req(struct io_kiocb *req)
 
 #define REQ_ISSUE_SLOW_FLAGS	(REQ_F_CREDS | REQ_F_ARM_LTIMEOUT)
 
-static inline int __io_issue_sqe(struct io_kiocb *req,
-				 unsigned int issue_flags,
-				 const struct io_issue_def *def)
+static __always_inline int __io_issue_sqe(struct io_kiocb *req,
+					  unsigned int issue_flags,
+					  const struct io_issue_def *def)
 {
 	const struct cred *creds = NULL;
 	struct io_kiocb *link = NULL;
@@ -1615,8 +1615,12 @@ static inline int __io_issue_sqe(struct io_kiocb *req,
 
 	ret = def->issue(req, issue_flags);
 
-	if (!def->audit_skip)
-		audit_uring_exit(!ret, ret);
+	if (!def->audit_skip) {
+		/* a request that is done has its result in the CQE */
+		int res = ret == IOU_COMPLETE ? req->cqe.res : ret;
+
+		audit_uring_exit(res >= 0, res);
+	}
 
 	if (unlikely(creds || link)) {
 		if (creds)
