@@ -311,6 +311,11 @@ int netif_mp_close_rxq(struct net_device *dev, unsigned int rxq_idx,
 {
 	int ret;
 
+	/* Callers only hold a netdev ref. An unregistered device has no
+	 * queues, and dev_memory_provider_uninstall() is long done with them.
+	 */
+	if (dev->reg_state > NETREG_REGISTERED && !dev->real_num_rx_queues)
+		return 0;
 	if (WARN_ON_ONCE(rxq_idx >= dev->real_num_rx_queues))
 		return -EINVAL;
 	if (!netif_rxq_is_leased(dev, rxq_idx))
