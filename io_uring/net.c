@@ -256,6 +256,31 @@ static int io_send_fastopen(struct io_kiocb *req, int ret,
 	return ret;
 }
 
+/*
+ * A receive that may wait returns 0 if there is nothing to read and the socket
+ * was shut down for reading. The datagram protocols look at that only once they
+ * are about to wait, a non-blocking attempt gets -EAGAIN. Poll reports such a
+ * socket as readable, so there is nothing to wait for either. Do what the
+ * blocking receive does, unless the request asked not to wait.
+ *
+ * The shutdown must have been there before the attempt, or data that was queued
+ * ahead of it might be missed.
+ */
+static int io_sock_recvmsg(struct io_kiocb *req, struct socket *sock,
+			   struct msghdr *msg, int flags)
+{
+	bool shutdown;
+	int ret;
+
+	/* must be read before the receive queue is looked at, see above */
+	shutdown = smp_load_acquire(&sock->sk->sk_shutdown) & RCV_SHUTDOWN;
+	ret = sock_recvmsg(sock, msg, flags);
+	if (unlikely(shutdown) && ret == -EAGAIN &&
+	    !(req->flags & REQ_F_NOWAIT) && !(flags & MSG_ERRQUEUE))
+		ret = 0;
+	return ret;
+}
+
 static void io_netmsg_iovec_free(struct io_async_msghdr *kmsg)
 {
 	if (kmsg->vec.iovec)
@@ -1175,10 +1200,11 @@ struct io_recvmsg_multishot_hdr {
 	struct sockaddr_storage addr;
 };
 
-static int io_recvmsg_multishot(struct socket *sock, struct io_sr_msg *io,
+static int io_recvmsg_multishot(struct io_kiocb *req, struct socket *sock,
 				struct io_async_msghdr *kmsg,
 				unsigned int flags, bool *finished)
 {
+	struct io_sr_msg *io = io_kiocb_to_cmd(req, struct io_sr_msg);
 	int err;
 	int copy_len;
 	struct io_recvmsg_multishot_hdr hdr;
@@ -1191,7 +1217,7 @@ static int io_recvmsg_multishot(struct socket *sock, struct io_sr_msg *io,
 	if (sock->file->f_flags & O_NONBLOCK)
 		flags |= MSG_DONTWAIT;
 
-	err = sock_recvmsg(sock, &kmsg->msg, flags);
+	err = io_sock_recvmsg(req, sock, &kmsg->msg, flags);
 	*finished = err <= 0;
 	if (err < 0)
 		return err;
@@ -1283,7 +1309,7 @@ retry_multishot:
 	control = kmsg->msg.msg_control_user;
 	controllen = kmsg->msg.msg_controllen;
 	if (req->flags & REQ_F_APOLL_MULTISHOT) {
-		ret = io_recvmsg_multishot(sock, sr, kmsg, flags,
+		ret = io_recvmsg_multishot(req, sock, kmsg, flags,
 					   &mshot_finished);
 		consumed = ret;
 	} else {
@@ -1485,7 +1511,7 @@ retry_multishot:
 		min_ret = iov_iter_count(&kmsg->msg.msg_iter);
 
 	sk_err = io_net_pending_error(sr, sock);
-	ret = sock_recvmsg(sock, &kmsg->msg, flags);
+	ret = io_sock_recvmsg(req, sock, &kmsg->msg, flags);
 	if (ret < min_ret) {
 		if (ret == -EAGAIN && force_nonblock) {
 			io_kbuf_recycle(req, sel.buf_list, issue_flags);
