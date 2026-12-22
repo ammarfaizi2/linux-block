@@ -168,6 +168,14 @@ static void io_release_ubuf(void *priv)
 	for (i = 0; i < imu->nr_bvecs; i++) {
 		struct folio *folio = bvec_folio(&imu->bvec[i]);
 
+		/*
+		 * Data is read into the buffer through the kernel mapping or
+		 * by DMA, which doesn't set the dirty bit of the user's PTE.
+		 * Without this, reclaim drops a folio that was clean when it
+		 * was pinned, or that has seen MADV_FREE since.
+		 */
+		if (!folio_test_dirty(folio))
+			folio_mark_dirty_lock(folio);
 		unpin_user_folio(folio, 1);
 	}
 }
