@@ -529,10 +529,13 @@ struct io_ring_ctx {
 	struct mutex			tctx_lock;
 
 	/* ctx exit and cancelation */
-	struct work_struct		exit_work;
-	/* the ctx is freed after a grace period, see io_ring_exit_work() */
+	struct delayed_work		exit_work;
+	/* started by the last reference, and by ->exit_task_work */
+	struct delayed_work		detach_work;
+	struct callback_head		exit_task_work;
+	unsigned long			exit_timeout;
+	/* the ctx is freed after a grace period, see io_ring_detach_work() */
 	struct rcu_work			free_rwork;
-	struct completion		ref_comp;
 
 	/* io-wq management, e.g. thread count */
 	u32				iowq_limits[2];

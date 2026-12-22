@@ -224,7 +224,7 @@ void io_req_local_work_add(struct io_kiocb *req, unsigned flags)
 	struct io_ring_ctx *ctx = req->ctx;
 	int nr_wait;
 
-	/* pairs with the grace period before the free in io_ring_exit_work() */
+	/* pairs with the grace period before the free in io_ring_detach_work() */
 	guard(rcu)();
 
 	/*
@@ -284,7 +284,7 @@ void io_req_normal_work_add(struct io_kiocb *req)
 	struct io_uring_task *tctx = req->tctx;
 	struct io_ring_ctx *ctx = req->ctx;
 
-	/* SQPOLL can retire the request on push, see io_ring_exit_work() */
+	/* SQPOLL can retire the request on push, see io_ring_detach_work() */
 	guard(rcu)();
 
 	/* tw run already pending, nothing else to do */
