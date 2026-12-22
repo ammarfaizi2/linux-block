@@ -233,7 +233,7 @@ static __cold struct io_ring_ctx *io_ring_ctx_alloc(struct io_uring_params *p)
 	if (!ctx)
 		return NULL;
 
-	xa_init(&ctx->io_bl_xa);
+	xa_init_flags(&ctx->io_bl_xa, XA_FLAGS_ACCOUNT);
 	xa_init(&ctx->hpage_acct);
 
 	/*
