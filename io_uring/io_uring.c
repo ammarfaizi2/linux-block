@@ -561,12 +561,17 @@ static inline void io_cq_lock(struct io_ring_ctx *ctx)
 	spin_lock(&ctx->completion_lock);
 }
 
+static inline void __io_cq_unlock(struct io_ring_ctx *ctx)
+{
+	if (!(ctx->int_flags & IO_RING_F_LOCKLESS_CQ))
+		spin_unlock(&ctx->completion_lock);
+}
+
 static inline void __io_cq_unlock_post(struct io_ring_ctx *ctx)
 {
 	io_commit_cqring(ctx);
 	if (!(ctx->int_flags & IO_RING_F_TASK_COMPLETE)) {
-		if (!(ctx->int_flags & IO_RING_F_LOCKLESS_CQ))
-			spin_unlock(&ctx->completion_lock);
+		__io_cq_unlock(ctx);
 		/* IOPOLL rings only need to wake up if it's also SQPOLL */
 		if (!(ctx->int_flags & IO_RING_F_SYSCALL_IOPOLL))
 			io_cqring_wake(ctx);
@@ -888,25 +893,22 @@ static inline struct io_cqe io_init_cqe(u64 user_data, s32 res, u32 cflags)
 	return (struct io_cqe) { .user_data = user_data, .res = res, .flags = cflags };
 }
 
-static __cold void io_cqe_overflow(struct io_ring_ctx *ctx, struct io_cqe *cqe,
+/*
+ * May sleep, so that memory reclaim can make room for the entry. A cgroup is
+ * at its limit all the time if it has page cache, and a CQE that is dropped
+ * for that is lost for good.
+ */
+static __cold bool io_cqe_overflow(struct io_ring_ctx *ctx, struct io_cqe *cqe,
 				   struct io_big_cqe *big_cqe)
 {
 	struct io_overflow_cqe *ocqe;
+	bool added;
 
 	ocqe = io_alloc_ocqe(ctx, cqe, big_cqe, GFP_KERNEL);
 	spin_lock(&ctx->completion_lock);
-	io_cqring_add_overflow(ctx, ocqe);
+	added = io_cqring_add_overflow(ctx, ocqe);
 	spin_unlock(&ctx->completion_lock);
-}
-
-static __cold bool io_cqe_overflow_locked(struct io_ring_ctx *ctx,
-					  struct io_cqe *cqe,
-					  struct io_big_cqe *big_cqe)
-{
-	struct io_overflow_cqe *ocqe;
-
-	ocqe = io_alloc_ocqe(ctx, cqe, big_cqe, GFP_NOWAIT);
-	return io_cqring_add_overflow(ctx, ocqe);
+	return added;
 }
 
 bool io_post_aux_cqe(struct io_ring_ctx *ctx, u64 user_data, s32 res, u32 cflags)
@@ -918,7 +920,9 @@ bool io_post_aux_cqe(struct io_ring_ctx *ctx, u64 user_data, s32 res, u32 cflags
 	if (unlikely(!filled)) {
 		struct io_cqe cqe = io_init_cqe(user_data, res, cflags);
 
-		filled = io_cqe_overflow_locked(ctx, &cqe, NULL);
+		spin_unlock(&ctx->completion_lock);
+		filled = io_cqe_overflow(ctx, &cqe, NULL);
+		io_cq_lock(ctx);
 	}
 	io_cq_unlock_post(ctx);
 	return filled;
@@ -1334,10 +1338,9 @@ void __io_submit_flush_completions(struct io_ring_ctx *ctx)
 			continue;
 		}
 		if (unlikely(!io_fill_cqe_req(ctx, req))) {
-			if (ctx->int_flags & IO_RING_F_LOCKLESS_CQ)
-				io_cqe_overflow(ctx, &req->cqe, &req->big_cqe);
-			else
-				io_cqe_overflow_locked(ctx, &req->cqe, &req->big_cqe);
+			__io_cq_unlock(ctx);
+			io_cqe_overflow(ctx, &req->cqe, &req->big_cqe);
+			__io_cq_lock(ctx);
 		}
 	}
 	__io_cq_unlock_post(ctx);
