@@ -597,6 +597,7 @@ const struct io_issue_def io_issue_defs[] = {
 		.needs_file		= 1,
 		.hash_reg_file		= 1,
 		.audit_skip		= 1,
+		.splice_in		= 1,
 		.prep			= io_copy_file_range_prep,
 		.issue			= io_copy_file_range,
 	},

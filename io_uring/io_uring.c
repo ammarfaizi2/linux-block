@@ -93,6 +93,7 @@
 #include "timeout.h"
 #include "poll.h"
 #include "rw.h"
+#include "splice.h"
 #include "alloc_cache.h"
 #include "eventfd.h"
 #include "wait.h"
@@ -437,6 +438,7 @@ static void io_req_queue_iowq_tw(struct io_tw_req tw_req, io_tw_token_t tw)
 
 void io_queue_iowq(struct io_kiocb *req)
 {
+	const struct io_issue_def *def = &io_issue_defs[req->opcode];
 	struct io_uring_task *tctx = req->tctx;
 
 	BUG_ON(!tctx);
@@ -464,7 +466,9 @@ void io_queue_iowq(struct io_kiocb *req)
 	 * for ever. It has to remain unbound work that isn't hashed.
 	 */
 	if (req->opcode != IORING_OP_SPLICE)
-		io_assign_file(req, &io_issue_defs[req->opcode], 0);
+		io_assign_file(req, def, 0);
+	if (def->splice_in)
+		io_splice_assign_in(req);
 
 	/* init ->work of the whole link before punting */
 	io_prep_async_link(req);

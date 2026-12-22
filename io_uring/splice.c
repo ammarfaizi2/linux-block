@@ -17,6 +17,7 @@
 
 struct io_splice {
 	struct file			*file_out;
+	struct file			*file_in;
 	loff_t				off_out;
 	loff_t				off_in;
 	u64				len;
@@ -36,6 +37,7 @@ static int __io_splice_prep(struct io_kiocb *req,
 	if (unlikely(sp->flags & ~valid_flags))
 		return -EINVAL;
 	sp->splice_fd_in = READ_ONCE(sqe->splice_fd_in);
+	sp->file_in = NULL;
 	sp->rsrc_node = NULL;
 	io_req_set_flags(req, REQ_F_FORCE_ASYNC);
 	return 0;
@@ -54,6 +56,8 @@ void io_splice_cleanup(struct io_kiocb *req)
 
 	if (sp->rsrc_node)
 		io_put_rsrc_node(req->ctx, sp->rsrc_node);
+	else if (sp->file_in)
+		fput(sp->file_in);
 }
 
 static struct file *io_splice_get_file(struct io_kiocb *req,
@@ -62,21 +66,45 @@ static struct file *io_splice_get_file(struct io_kiocb *req,
 	struct io_splice *sp = io_kiocb_to_cmd(req, struct io_splice);
 	struct io_ring_ctx *ctx = req->ctx;
 	struct io_rsrc_node *node;
-	struct file *file = NULL;
 
-	if (!(sp->flags & SPLICE_F_FD_IN_FIXED))
-		return io_file_get_normal(req, sp->splice_fd_in);
+	if (sp->file_in)
+		return sp->file_in;
 
-	io_ring_submit_lock(ctx, issue_flags);
-	node = io_rsrc_node_lookup(&ctx->file_table.data, sp->splice_fd_in);
-	if (node) {
-		node->refs++;
-		sp->rsrc_node = node;
-		file = io_slot_file(node);
-		io_req_set_flags(req, REQ_F_NEED_CLEANUP);
+	if (!(sp->flags & SPLICE_F_FD_IN_FIXED)) {
+		sp->file_in = io_file_get_normal(req, sp->splice_fd_in);
+	} else {
+		io_ring_submit_lock(ctx, issue_flags);
+		node = io_rsrc_node_lookup(&ctx->file_table.data, sp->splice_fd_in);
+		if (node) {
+			node->refs++;
+			sp->rsrc_node = node;
+			sp->file_in = io_slot_file(node);
+		}
+		io_ring_submit_unlock(ctx, issue_flags);
 	}
-	io_ring_submit_unlock(ctx, issue_flags);
-	return file;
+	if (sp->file_in)
+		io_req_set_flags(req, REQ_F_NEED_CLEANUP);
+	return sp->file_in;
+}
+
+/* a registered file is put on cleanup, that needs ->uring_lock */
+static void io_splice_put_file(struct io_kiocb *req)
+{
+	struct io_splice *sp = io_kiocb_to_cmd(req, struct io_splice);
+
+	if (sp->flags & SPLICE_F_FD_IN_FIXED)
+		return;
+	fput(sp->file_in);
+	sp->file_in = NULL;
+}
+
+/*
+ * Look up the input file as the request is queued to io-wq, like ->file. If
+ * that fails, leave the error handling to the worker.
+ */
+void io_splice_assign_in(struct io_kiocb *req)
+{
+	io_splice_get_file(req, 0);
 }
 
 int io_tee(struct io_kiocb *req, unsigned int issue_flags)
@@ -98,8 +126,7 @@ int io_tee(struct io_kiocb *req, unsigned int issue_flags)
 	if (sp->len)
 		ret = do_tee(in, out, sp->len, flags);
 
-	if (!(sp->flags & SPLICE_F_FD_IN_FIXED))
-		fput(in);
+	io_splice_put_file(req);
 done:
 	if (ret != sp->len)
 		req_set_fail(req);
@@ -139,8 +166,7 @@ int io_splice(struct io_kiocb *req, unsigned int issue_flags)
 	if (sp->len)
 		ret = do_splice(in, poff_in, out, poff_out, sp->len, flags);
 
-	if (!(sp->flags & SPLICE_F_FD_IN_FIXED))
-		fput(in);
+	io_splice_put_file(req);
 done:
 	if (ret != sp->len)
 		req_set_fail(req);
@@ -165,6 +191,7 @@ int io_copy_file_range_prep(struct io_kiocb *req, const struct io_uring_sqe *sqe
 	if (unlikely(sp->flags & ~SPLICE_F_FD_IN_FIXED))
 		return -EINVAL;
 	sp->splice_fd_in = READ_ONCE(sqe->splice_fd_in);
+	sp->file_in = NULL;
 	sp->rsrc_node = NULL;
 	io_req_set_flags(req, REQ_F_FORCE_ASYNC);
 	return 0;
@@ -188,8 +215,7 @@ int io_copy_file_range(struct io_kiocb *req, unsigned int issue_flags)
 	ret = vfs_copy_file_range(in, sp->off_in, out, sp->off_out,
 				  min_t(size_t, sp->len, MAX_RW_COUNT), 0);
 
-	if (!(sp->flags & SPLICE_F_FD_IN_FIXED))
-		fput(in);
+	io_splice_put_file(req);
 done:
 	if (ret != sp->len)
 		req_set_fail(req);
