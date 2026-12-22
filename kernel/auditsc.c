@@ -1930,6 +1930,9 @@ void __audit_uring_exit(int success, long code)
 
 	audit_return_fixup(ctx, success, code);
 	if (ctx->context == AUDIT_CTX_SYSCALL) {
+		enum audit_state state = ctx->current_state;
+		u64 prio = ctx->prio;
+
 		/*
 		 * NOTE: See the note in __audit_uring_entry() about the case
 		 *       where we may be called from process context before we
@@ -1949,13 +1952,30 @@ void __audit_uring_exit(int success, long code)
 		 * solves the problem where users have a filter to block *all*
 		 * syscall records in the "exit" filter; we want to preserve
 		 * the behavior here.
+		 *
+		 * One system call can issue many operations. Start afresh for
+		 * each, or the rule that matched the first one decides about
+		 * all that follow.
 		 */
+		if (ctx->state == AUDIT_STATE_BUILD) {
+			ctx->current_state = AUDIT_STATE_BUILD;
+			ctx->prio = 0;
+		}
 		audit_filter_syscall(current, ctx);
 		if (ctx->current_state != AUDIT_STATE_RECORD)
 			audit_filter_uring(current, ctx);
 		audit_filter_inodes(current, ctx);
-		if (ctx->current_state != AUDIT_STATE_RECORD)
+
+		/* no rule: log it if there will be a record anyway */
+		if (ctx->current_state == AUDIT_STATE_BUILD)
+			ctx->current_state = state;
+		if (ctx->current_state != AUDIT_STATE_RECORD) {
+			/* the system call keeps what it had */
+			ctx->current_state = state;
+			ctx->prio = prio;
 			return;
+		}
+		ctx->prio = max(ctx->prio, prio);
 
 		audit_log_uring(ctx);
 		return;
