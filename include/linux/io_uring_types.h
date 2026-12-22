@@ -148,6 +148,9 @@ struct io_uring_task {
 	const struct io_ring_ctx 	*last;
 	struct task_struct		*task;
 	struct io_wq			*io_wq;
+	/* ->cached_creds spare references to ->creds, see io_get_task_creds() */
+	const struct cred		*creds;
+	unsigned int			cached_creds;
 	/*
 	 * Consumer cursor for ->task_list. Only popped by the task itself,
 	 * or by ->fallback_work once the task can no longer run task_work.
