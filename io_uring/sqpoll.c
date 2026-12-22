@@ -288,9 +288,23 @@ static unsigned int io_sq_tw(int max_entries)
 	unsigned int count = 0;
 
 	tctx_task_work_run(tctx, max_entries, &count);
-	if (task_work_pending(current))
-		task_work_run();
 	return count;
+}
+
+/*
+ * Run the other task_work, like a final fput(). What it does is not up to us:
+ * it can sleep for as long as it likes, or until some other thread of the
+ * process has done something. That thread may want sqd->lock first, so drop it.
+ */
+static void io_sq_run_task_work(struct io_sq_data *sqd)
+{
+	if (!task_work_pending(current))
+		return;
+
+	mutex_unlock(&sqd->lock);
+	task_work_run();
+	mutex_lock(&sqd->lock);
+	sqd->sq_cpu = raw_smp_processor_id();
 }
 
 static bool io_sq_tw_pending(void)
@@ -392,6 +406,7 @@ static int io_sq_thread(void *data)
 		}
 		if (io_sq_tw(IORING_TW_CAP_ENTRIES_VALUE))
 			sqt_spin = true;
+		io_sq_run_task_work(sqd);
 
 		list_for_each_entry(ctx, &sqd->ctx_list, sqd_list) {
 			if (io_napi(ctx)) {
@@ -476,8 +491,8 @@ static int io_sq_thread(void *data)
 	put_task_struct(current);
 	list_for_each_entry(ctx, &sqd->ctx_list, sqd_list)
 		atomic_or(IORING_SQ_NEED_WAKEUP, &ctx->rings->sq_flags);
-	io_run_task_work();
 	mutex_unlock(&sqd->lock);
+	io_run_task_work();
 err_out:
 	io_sq_data_release(sqd);
 	do_exit(0);
