@@ -11,7 +11,7 @@ struct io_cancel_data {
 	u8 opcode;
 	u32 flags;
 	int seq;
-	/* io_try_cancel() has found it being run by io-wq, and flagged it */
+	/* io_try_cancel() has found it, but it is being run or completed */
 	bool running;
 };
 
