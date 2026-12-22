@@ -571,7 +571,12 @@ static __cold bool io_uring_try_cancel_iowq(struct io_ring_ctx *ctx)
 			continue;
 		cret = io_wq_cancel_cb(tctx->io_wq, io_cancel_ctx_cb, ctx, true,
 				       NULL);
-		ret |= (cret != IO_WQ_CANCEL_NOTFOUND);
+		/*
+		 * A worker that is busy with a request has been told, another
+		 * round right now does nothing for it. Leave it to the caller
+		 * to come back later, it may not end for a long time.
+		 */
+		ret |= (cret == IO_WQ_CANCEL_OK);
 	}
 	mutex_unlock(&ctx->tctx_lock);
 	mutex_unlock(&ctx->uring_lock);
@@ -584,8 +589,6 @@ __cold bool io_uring_try_cancel_requests(struct io_ring_ctx *ctx,
 					 unsigned int flags)
 {
 	bool cancel_all = flags & IO_CANCEL_ALL;
-	struct io_task_cancel cancel = { .tctx = tctx, .all = cancel_all, };
-	enum io_wq_cancel cret;
 	bool ret = false;
 
 	/* set it so io_req_local_work_add() would wake us up */
@@ -599,17 +602,9 @@ __cold bool io_uring_try_cancel_requests(struct io_ring_ctx *ctx,
 	if (!ctx->rings)
 		return false;
 
-	if (!tctx) {
+	/* a task does that itself, for all of its rings at once */
+	if (!tctx)
 		ret |= io_uring_try_cancel_iowq(ctx);
-	} else if (tctx->io_wq) {
-		/*
-		 * Cancels requests of all rings, not only @ctx, but
-		 * it's fine as the task is in exit/exec.
-		 */
-		cret = io_wq_cancel_cb(tctx->io_wq, io_cancel_task_cb,
-				       &cancel, true, NULL);
-		ret |= (cret != IO_WQ_CANCEL_NOTFOUND);
-	}
 
 	/* SQPOLL thread does its own polling */
 	if ((!(ctx->flags & IORING_SETUP_SQPOLL) && cancel_all) ||
@@ -739,6 +734,7 @@ static __cold void io_tctx_leave_notifs(struct io_uring_task *tctx,
 __cold void io_uring_cancel_generic(bool cancel_all, struct io_sq_data *sqd)
 {
 	struct io_uring_task *tctx = current->io_uring;
+	struct io_task_cancel cancel = { .tctx = tctx, };
 	struct io_ring_ctx *ctx;
 	struct io_tctx_node *node;
 	unsigned int flags = 0;
@@ -772,17 +768,24 @@ __cold void io_uring_cancel_generic(bool cancel_all, struct io_sq_data *sqd)
 		flags = IO_CANCEL_ALL | IO_CANCEL_KEEP_TIMEOUTS;
 	if (sqd)
 		flags |= IO_CANCEL_SQPOLL;
+	cancel.all = flags & IO_CANCEL_ALL;
 
 	atomic_inc(&tctx->in_cancel);
 	do {
-		bool loop = false;
+		enum io_wq_cancel cret = IO_WQ_CANCEL_NOTFOUND;
 		unsigned int state;
+		bool loop;
 
 		io_uring_drop_tctx_refs(current);
 		/* read completions before checking for them, and cancelations */
 		inflight = tctx_inflight(tctx, false);
 		if (io_tctx_cancel_done(tctx, cancel_all, group_exit))
 			break;
+
+		if (tctx->io_wq)
+			cret = io_wq_cancel_cb(tctx->io_wq, io_cancel_task_cb,
+					       &cancel, true, NULL);
+		loop = cret == IO_WQ_CANCEL_OK;
 
 		if (!sqd) {
 			xa_for_each(&tctx->xa, index, node) {
@@ -801,11 +804,7 @@ __cold void io_uring_cancel_generic(bool cancel_all, struct io_sq_data *sqd)
 		}
 
 		if (loop) {
-			/*
-			 * A request that runs in io-wq and doesn't end makes
-			 * each round come here. Don't hold sqd->lock for that
-			 * long either.
-			 */
+			/* it can take many rounds, let others have the lock */
 			if (sqd)
 				mutex_unlock(&sqd->lock);
 			cond_resched();
@@ -848,6 +847,14 @@ __cold void io_uring_cancel_generic(bool cancel_all, struct io_sq_data *sqd)
 
 			if (state & TASK_INTERRUPTIBLE)
 				timeout = MAX_SCHEDULE_TIMEOUT;
+			/*
+			 * A worker that is busy with a request has been told.
+			 * It wakes us up when the request is done, but not if
+			 * it arms poll for it instead. Look again after a while
+			 * then, there is no use in doing that all the time.
+			 */
+			if (cret == IO_WQ_CANCEL_RUNNING)
+				timeout = min(timeout, HZ / 20);
 			/*
 			 * Some requests take as long as they like, even when
 			 * canceled. Don't hold sqd->lock while waiting for
