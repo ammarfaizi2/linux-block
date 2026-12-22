@@ -332,6 +332,8 @@ enum {
 	IO_RING_F_IOWQ_LIMITS_SET	= BIT(12),
 	/* restrictions were inherited from the task that created the ring */
 	IO_RING_F_RESTRICT_INHERITED	= BIT(13),
+	/* the ring is closed, ->exit_work takes care of it */
+	IO_RING_F_EXITING		= BIT(14),
 };
 
 struct iou_ctx {};
@@ -534,6 +536,8 @@ struct io_ring_ctx {
 	struct delayed_work		detach_work;
 	struct callback_head		exit_task_work;
 	unsigned long			exit_timeout;
+	/* when ->exit_work has last seen something that it must come back for */
+	unsigned long			exit_busy;
 	/* the ctx is freed after a grace period, see io_ring_detach_work() */
 	struct rcu_work			free_rwork;
 

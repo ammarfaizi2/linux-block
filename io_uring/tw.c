@@ -24,6 +24,9 @@ static void ctx_flush_and_put(struct io_ring_ctx *ctx, io_tw_token_t tw)
 		atomic_andnot(IORING_SQ_TASKRUN, &ctx->rings->sq_flags);
 
 	io_submit_flush_completions(ctx);
+	/* don't leave the references of the requests to the exit work */
+	if (unlikely(tw.cancel) && percpu_ref_is_dying(&ctx->refs))
+		__io_req_caches_free(ctx);
 	mutex_unlock(&ctx->uring_lock);
 	percpu_ref_put(&ctx->refs);
 }
@@ -248,6 +251,9 @@ void io_req_local_work_add(struct io_kiocb *req, unsigned flags)
 		/* whoever sets the flag wakes ->poll_wq afterwards */
 		if (data_race(ctx->int_flags) & IO_RING_F_POLL_ACTIVATED)
 			io_local_work_wake_poll(ctx, flags);
+		/* whoever sets the flag looks for local work afterwards */
+		if (unlikely(data_race(ctx->int_flags) & IO_RING_F_EXITING))
+			io_ring_exit_kick(ctx);
 	}
 
 	/*

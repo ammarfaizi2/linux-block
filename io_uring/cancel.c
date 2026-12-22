@@ -552,12 +552,17 @@ __cold bool io_cancel_ctx_cb(struct io_wq_work *work, void *data)
 	return req->ctx == data;
 }
 
-static __cold bool io_uring_try_cancel_iowq(struct io_ring_ctx *ctx)
+/*
+ * Cancel the io-wq work of a ring that is closed. Returns true if queued work
+ * was canceled. @busy tells if workers are still busy with some.
+ */
+__cold bool io_uring_try_cancel_iowq(struct io_ring_ctx *ctx, bool *busy)
 {
 	struct io_tctx_node *node;
 	enum io_wq_cancel cret;
 	bool ret = false;
 
+	*busy = false;
 	mutex_lock(&ctx->uring_lock);
 	mutex_lock(&ctx->tctx_lock);
 	list_for_each_entry(node, &ctx->tctx_list, ctx_node) {
@@ -577,6 +582,7 @@ static __cold bool io_uring_try_cancel_iowq(struct io_ring_ctx *ctx)
 		 * to come back later, it may not end for a long time.
 		 */
 		ret |= (cret == IO_WQ_CANCEL_OK);
+		*busy |= (cret == IO_WQ_CANCEL_RUNNING);
 	}
 	mutex_unlock(&ctx->tctx_lock);
 	mutex_unlock(&ctx->uring_lock);
@@ -601,10 +607,6 @@ __cold bool io_uring_try_cancel_requests(struct io_ring_ctx *ctx,
 	/* failed during ring init, it couldn't have issued any requests */
 	if (!ctx->rings)
 		return false;
-
-	/* a task does that itself, for all of its rings at once */
-	if (!tctx)
-		ret |= io_uring_try_cancel_iowq(ctx);
 
 	/* SQPOLL thread does its own polling */
 	if ((!(ctx->flags & IORING_SETUP_SQPOLL) && cancel_all) ||

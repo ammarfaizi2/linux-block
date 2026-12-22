@@ -60,6 +60,9 @@ __cold void io_notif_work(struct work_struct *work)
 	llist_for_each_entry_safe(notif, tmp, node, io_task_work.node)
 		io_notif_tw_complete((struct io_tw_req){notif}, ts);
 	io_submit_flush_completions(ctx);
+	/* as in ctx_flush_and_put() */
+	if (percpu_ref_is_dying(&ctx->refs))
+		__io_req_caches_free(ctx);
 	mutex_unlock(&ctx->uring_lock);
 	percpu_ref_put(&ctx->refs);
 }

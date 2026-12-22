@@ -121,7 +121,8 @@
 #define IO_DISARM_MASK (REQ_F_ARM_LTIMEOUT | REQ_F_LINK_TIMEOUT | REQ_F_FAIL)
 
 static void io_queue_sqe(struct io_kiocb *req, unsigned int extra_flags);
-static void __io_req_caches_free(struct io_ring_ctx *ctx);
+static void io_ring_exit_work(struct work_struct *work);
+static void io_ring_detach_work(struct work_struct *work);
 
 static __read_mostly DEFINE_STATIC_KEY_DEFERRED_FALSE(io_key_has_sqarray, HZ);
 
@@ -286,6 +287,8 @@ static __cold struct io_ring_ctx *io_ring_ctx_alloc(struct io_uring_params *p)
 	mpscq_init(&ctx->work_list, &ctx->work_head);
 	init_llist_head(&ctx->notif_list);
 	INIT_WORK(&ctx->notif_work, io_notif_work);
+	INIT_DELAYED_WORK(&ctx->exit_work, io_ring_exit_work);
+	INIT_DELAYED_WORK(&ctx->detach_work, io_ring_detach_work);
 	INIT_LIST_HEAD(&ctx->tctx_list);
 	mutex_init(&ctx->tctx_lock);
 	ctx->submit_state.free_list.next = NULL;
@@ -2410,7 +2413,8 @@ static int rings_size(unsigned int flags, unsigned int sq_entries,
 	return 0;
 }
 
-static __cold void __io_req_caches_free(struct io_ring_ctx *ctx)
+__cold void __io_req_caches_free(struct io_ring_ctx *ctx)
+	__must_hold(&ctx->uring_lock)
 {
 	struct io_kiocb *req;
 	int nr = 0;
@@ -2598,10 +2602,15 @@ static __cold void io_tctx_exit_cb(struct callback_head *cb)
 /*
  * Cancel what can be canceled on a dying ring and reap what has completed.
  * Only waits on polled I/O, never anything else.
+ *
+ * Returns true if there may soon be more to do that nobody tells us about. A
+ * worker that is busy with a request can arm poll for it, or start the next one
+ * of a link. The SQPOLL thread reaps polled I/O.
  */
-static __cold void io_ring_ctx_cancel(struct io_ring_ctx *ctx)
+static __cold bool io_ring_ctx_cancel(struct io_ring_ctx *ctx)
 {
 	struct io_sq_data *sqd = ctx->sq_data;
+	bool loop, busy;
 
 	if (test_bit(IO_CHECK_CQ_OVERFLOW_BIT, &ctx->check_cq)) {
 		scoped_guard(mutex, &ctx->uring_lock)
@@ -2618,20 +2627,28 @@ static __cold void io_ring_ctx_cancel(struct io_ring_ctx *ctx)
 		if (ctx->flags & IORING_SETUP_DEFER_TASKRUN)
 			io_cancel_local_task_work(ctx);
 		cond_resched();
-	} while (io_uring_try_cancel_requests(ctx, NULL, IO_CANCEL_ALL));
+		/* first, so that what a worker leaves behind is found below */
+		loop = io_uring_try_cancel_iowq(ctx, &busy);
+		loop |= io_uring_try_cancel_requests(ctx, NULL, IO_CANCEL_ALL);
+	} while (loop);
 
 	if (sqd) {
 		struct task_struct *tsk;
 
 		io_sq_thread_park(sqd);
 		tsk = sqpoll_task_locked(sqd);
-		if (tsk && tsk->io_uring && tsk->io_uring->io_wq)
-			io_wq_cancel_cb(tsk->io_uring->io_wq,
-					io_cancel_ctx_cb, ctx, true, NULL);
+		if (tsk && tsk->io_uring && tsk->io_uring->io_wq &&
+		    io_wq_cancel_cb(tsk->io_uring->io_wq, io_cancel_ctx_cb, ctx,
+				    true, NULL) != IO_WQ_CANCEL_NOTFOUND)
+			busy = true;
 		io_sq_thread_unpark(sqd);
 	}
+	if (!list_empty(&ctx->iopoll_list))
+		busy = true;
 
+	/* last, the requests in there hold references to the ring */
 	io_req_caches_free(ctx);
+	return busy;
 }
 
 /* Number of requests that should be waited for */
@@ -2740,6 +2757,7 @@ static __cold void io_ring_detach_work(struct work_struct *work)
 	struct io_tctx_node *node;
 	int ret;
 
+	/* it may still be in the round that has dropped the last reference */
 	cancel_delayed_work_sync(&ctx->exit_work);
 
 	mutex_lock(&ctx->uring_lock);
@@ -2765,6 +2783,8 @@ static __cold void io_ring_detach_work(struct work_struct *work)
 	spin_lock(&ctx->completion_lock);
 	spin_unlock(&ctx->completion_lock);
 
+	/* whoever has added the last local work may be about to start it */
+	disable_delayed_work_sync(&ctx->exit_work);
 	/*
 	 * Free the ring after a grace period. This pairs with the RCU read
 	 * sections in the task_work add paths, which look at the rings and
@@ -2773,6 +2793,16 @@ static __cold void io_ring_detach_work(struct work_struct *work)
 	 */
 	INIT_RCU_WORK(&ctx->free_rwork, io_ring_ctx_free_work);
 	queue_rcu_work(iou_wq, &ctx->free_rwork);
+}
+
+/*
+ * Local work of a closed ring has no task to run it, only ->exit_work does.
+ * Can be called from any context, within the RCU read section in which the work
+ * was added. That keeps the ring, see io_ring_detach_work().
+ */
+__cold void io_ring_exit_kick(struct io_ring_ctx *ctx)
+{
+	mod_delayed_work(iou_wq, &ctx->exit_work, 0);
 }
 
 /*
@@ -2785,10 +2815,17 @@ static __cold void io_ring_exit_work(struct work_struct *work)
 {
 	struct io_ring_ctx *ctx = container_of(to_delayed_work(work),
 					       struct io_ring_ctx, exit_work);
-	unsigned long interval = HZ / 20;
+	unsigned long interval;
 
-	io_ring_ctx_cancel(ctx);
-
+	if (io_ring_ctx_cancel(ctx))
+		ctx->exit_busy = jiffies;
+	/*
+	 * All that is left are requests that have been canceled, if possible.
+	 * They don't need us to complete, see io_ring_exit_kick() and
+	 * ctx_flush_and_put(). There is no limit to the number of rings that
+	 * wait for that, so look after them less and less often.
+	 */
+	interval = clamp(jiffies - ctx->exit_busy, HZ / 20, HZ * 10);
 	if (time_after(jiffies, READ_ONCE(ctx->exit_timeout))) {
 		WARN_ON_ONCE(io_ring_exit_stuck(ctx));
 		/* there is little hope left, don't run it too often */
@@ -2829,9 +2866,15 @@ static __cold void io_ring_ctx_wait_and_kill(struct io_ring_ctx *ctx)
 			io_uring_drop_tctx_refs(current);
 	}
 
-	INIT_DELAYED_WORK(&ctx->exit_work, io_ring_exit_work);
-	INIT_DELAYED_WORK(&ctx->detach_work, io_ring_detach_work);
+	ctx->exit_busy = jiffies;
 	ctx->exit_timeout = jiffies + IO_URING_EXIT_WAIT_MAX;
+	/*
+	 * Local work that doesn't see the flag is there when ->exit_work runs
+	 * for the first time. Queueing that implies a full barrier, which pairs
+	 * with the one in mpscq_push().
+	 */
+	scoped_guard(mutex, &ctx->uring_lock)
+		ctx->int_flags |= IO_RING_F_EXITING;
 	/*
 	 * Use system_dfl_wq to avoid spawning tons of event kworkers
 	 * if we're exiting a ton of rings at the same time. It just adds
