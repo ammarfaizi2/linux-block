@@ -2091,9 +2091,11 @@ ssize_t tls_sw_splice_read(struct socket *sock,  loff_t *ppos,
 		goto splice_read_end;
 
 	for (;;) {
-		if (!skb_queue_empty(&ctx->rx_list)) {
-			skb = __skb_dequeue(&ctx->rx_list);
-		} else {
+		/* The record stays on rx_list until all of it is consumed, so
+		 * that tls_sk_poll() sees it.
+		 */
+		skb = skb_peek(&ctx->rx_list);
+		if (!skb) {
 			struct tls_decrypt_arg darg;
 
 			err = tls_rx_rec_wait(sk, nonblock, true, false);
@@ -2108,6 +2110,7 @@ ssize_t tls_sw_splice_read(struct socket *sock,  loff_t *ppos,
 
 			tls_rx_rec_done(ctx);
 			skb = darg.skb;
+			__skb_queue_tail(&ctx->rx_list, skb);
 		}
 
 		rxm = strp_msg(skb);
@@ -2116,36 +2119,34 @@ ssize_t tls_sw_splice_read(struct socket *sock,  loff_t *ppos,
 		/* splice does not support reading control messages */
 		if (tlm->control != TLS_RECORD_TYPE_DATA) {
 			err = -EINVAL;
-			goto splice_requeue;
+			goto splice_read_end;
 		}
 
 		/* Splicing zero bytes would read as EOF */
 		if (rxm->full_len)
 			break;
 
+		__skb_unlink(skb, &ctx->rx_list);
 		consume_skb(skb);
 	}
 
 	chunk = min_t(unsigned int, rxm->full_len, len);
 	copied = skb_splice_bits(skb, sk, rxm->offset, pipe, chunk, flags);
 	if (copied < 0)
-		goto splice_requeue;
+		goto splice_read_end;
 
 	if (copied < rxm->full_len) {
 		rxm->offset += copied;
 		rxm->full_len -= copied;
-		goto splice_requeue;
+		goto splice_read_end;
 	}
 
+	__skb_unlink(skb, &ctx->rx_list);
 	consume_skb(skb);
 
 splice_read_end:
 	tls_rx_reader_unlock(sk, ctx);
 	return copied ? : err;
-
-splice_requeue:
-	__skb_queue_head(&ctx->rx_list, skb);
-	goto splice_read_end;
 }
 
 int tls_sw_read_sock(struct sock *sk, read_descriptor_t *desc,
