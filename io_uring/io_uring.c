@@ -364,11 +364,6 @@ static void io_prep_async_work(struct io_kiocb *req)
 {
 	const struct io_issue_def *def = &io_issue_defs[req->opcode];
 
-	if (!(req->flags & REQ_F_CREDS)) {
-		io_req_set_flags(req, REQ_F_CREDS);
-		req->creds = get_current_cred();
-	}
-
 	req->work.list.next = NULL;
 	atomic_set(&req->work.flags, 0);
 	if (req->flags & REQ_F_FORCE_ASYNC)
@@ -1593,7 +1588,16 @@ static __cold void io_drain_req(struct io_kiocb *req)
 		ctx->int_flags &= ~IO_RING_F_DRAIN_ACTIVE;
 }
 
-#define REQ_ISSUE_SLOW_FLAGS	(REQ_F_CREDS | REQ_F_ARM_LTIMEOUT)
+/*
+ * A request runs with the credentials it was submitted with, no matter when
+ * and by which task it is issued. Those are nearly always the ones the ring
+ * was set up with, which it keeps a reference to. A request only has its own,
+ * and REQ_F_CREDS set, if they are different.
+ */
+static inline const struct cred *io_req_creds(struct io_kiocb *req)
+{
+	return req->flags & REQ_F_CREDS ? req->creds : req->ctx->creds;
+}
 
 static __always_inline int __io_issue_sqe(struct io_kiocb *req,
 					  unsigned int issue_flags,
@@ -1603,12 +1607,10 @@ static __always_inline int __io_issue_sqe(struct io_kiocb *req,
 	struct io_kiocb *link = NULL;
 	int ret;
 
-	if (unlikely(req->flags & REQ_ISSUE_SLOW_FLAGS)) {
-		if ((req->flags & REQ_F_CREDS) && req->creds != current_cred())
-			creds = override_creds(req->creds);
-		if (req->flags & REQ_F_ARM_LTIMEOUT)
-			link = __io_prep_linked_timeout(req);
-	}
+	if (unlikely(io_req_creds(req) != current_cred()))
+		creds = override_creds(io_req_creds(req));
+	if (unlikely(req->flags & REQ_F_ARM_LTIMEOUT))
+		link = __io_prep_linked_timeout(req);
 
 	if (!def->audit_skip)
 		audit_uring_entry(req->opcode);
@@ -2160,6 +2162,13 @@ static inline int io_submit_sqe(struct io_ring_ctx *ctx, struct io_kiocb *req,
 	if (unlikely(ret))
 		return io_submit_fail_init(sqe, req, ret);
 
+	/* see io_req_creds(), a personality has been taken care of already */
+	if (unlikely(ctx->creds != current_cred()) &&
+	    !(req->flags & REQ_F_CREDS)) {
+		req->creds = get_current_cred();
+		io_req_set_flags(req, REQ_F_CREDS);
+	}
+
 	trace_io_uring_submit_req(req);
 
 	/*
@@ -2438,8 +2447,7 @@ static __cold void io_ring_ctx_free(struct io_ring_ctx *ctx)
 	io_destroy_buffers(ctx);
 	io_free_region(ctx->user, &ctx->param_region);
 	mutex_unlock(&ctx->uring_lock);
-	if (ctx->sq_creds)
-		put_cred(ctx->sq_creds);
+	put_cred(ctx->creds);
 	if (ctx->submitter_task)
 		put_task_struct(ctx->submitter_task);
 
@@ -3403,6 +3411,7 @@ static __cold int io_uring_create(struct io_ctx_config *config)
 		ctx->int_flags |= IO_RING_F_COMPAT;
 	if (!ns_capable_noaudit(&init_user_ns, CAP_IPC_LOCK))
 		ctx->user = get_uid(current_user());
+	ctx->creds = get_current_cred();
 
 	/*
 	 * For SQPOLL, we just need a wakeup, always. For !SQPOLL, if
