@@ -63,9 +63,9 @@ __cold void io_notif_work(struct work_struct *work)
 }
 
 /*
- * The notification has outlived the program that sent the data, its task runs
- * another one now that must not be bothered with it. See io_tctx_leave_notifs().
- * Let the ring complete it.
+ * The notification has outlived the program or the SQPOLL thread that sent the
+ * data, see io_tctx_leave_notifs(). Its task is gone, or runs another program
+ * that must not be bothered with it. Let the ring complete it.
  */
 static __cold void io_notif_work_add(struct io_kiocb *notif)
 {

@@ -697,11 +697,8 @@ static s64 tctx_inflight_exit(struct io_uring_task *tctx)
 }
 
 static bool io_tctx_cancel_done(struct io_uring_task *tctx, bool cancel_all,
-				bool group_exit, bool sqpoll)
+				bool group_exit)
 {
-	/* nobody else runs the task_work that completes its notifications */
-	if (sqpoll)
-		return !tctx_inflight(tctx, false);
 	if (cancel_all)
 		return tctx_inflight_cancelable(tctx) <= 0;
 	if (tctx_inflight(tctx, true))
@@ -711,15 +708,24 @@ static bool io_tctx_cancel_done(struct io_uring_task *tctx, bool cancel_all,
 
 /*
  * Don't take the pending notifications along into the program that execve() is
- * about to start. From here on their rings complete them, see
- * io_tx_ubuf_complete(). Those that have been queued as task_work are run here,
- * wait for the ones that are just about to.
+ * about to start, nor into the exit of the SQPOLL thread. From here on their
+ * rings complete them, see io_tx_ubuf_complete(). Those that have been queued
+ * as task_work are run here, wait for the ones that are just about to.
  */
-static __cold void io_tctx_leave_notifs(struct io_uring_task *tctx)
+static __cold void io_tctx_leave_notifs(struct io_uring_task *tctx,
+					struct io_sq_data *sqd)
 {
 	WRITE_ONCE(tctx->notif_gen, tctx->notif_gen + 1);
+	/*
+	 * As for the other waits, don't make those who want the lock wait too.
+	 * Not all task_work is ours, something like a final fput() can sleep.
+	 */
+	if (sqd)
+		mutex_unlock(&sqd->lock);
 	synchronize_rcu();
 	io_run_task_work();
+	if (sqd)
+		mutex_lock(&sqd->lock);
 	io_uring_drop_tctx_refs(current);
 }
 
@@ -772,7 +778,7 @@ __cold void io_uring_cancel_generic(bool cancel_all, struct io_sq_data *sqd)
 		io_uring_drop_tctx_refs(current);
 		/* read completions before checking for them, and cancelations */
 		inflight = tctx_inflight(tctx, false);
-		if (io_tctx_cancel_done(tctx, cancel_all, group_exit, sqd))
+		if (io_tctx_cancel_done(tctx, cancel_all, group_exit))
 			break;
 
 		if (!sqd) {
@@ -840,11 +846,11 @@ __cold void io_uring_cancel_generic(bool cancel_all, struct io_sq_data *sqd)
 			if (state & TASK_INTERRUPTIBLE)
 				timeout = MAX_SCHEDULE_TIMEOUT;
 			/*
-			 * A zero-copy notification can't be canceled, and a
-			 * peer that doesn't read keeps it pending. Don't hold
-			 * sqd->lock while waiting for it, or whoever wants the
-			 * lock sleeps as long. No ring is used across this,
-			 * the next round walks ->ctx_list anew.
+			 * Some requests take as long as they like, even when
+			 * canceled. Don't hold sqd->lock while waiting for
+			 * them, or whoever wants the lock sleeps as long. No
+			 * ring is used across this, the next round walks
+			 * ->ctx_list anew.
 			 */
 			if (sqd)
 				mutex_unlock(&sqd->lock);
@@ -859,7 +865,7 @@ end_wait:
 	io_uring_clean_tctx(tctx);
 	if (cancel_all) {
 		if (atomic_read(&tctx->nr_notifs))
-			io_tctx_leave_notifs(tctx);
+			io_tctx_leave_notifs(tctx, sqd);
 		/*
 		 * We shouldn't run task_works after cancel, so just leave
 		 * ->in_cancel set for normal exit.
