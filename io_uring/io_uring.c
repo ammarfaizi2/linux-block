@@ -1946,7 +1946,7 @@ static int io_init_req(struct io_ring_ctx *ctx, struct io_kiocb *req,
 {
 	const struct io_issue_def *def;
 	unsigned int sqe_flags;
-	int personality;
+	int personality, ret;
 
 	req->ctx = ctx;
 	req->opcode = READ_ONCE(sqe->opcode);
@@ -2049,8 +2049,6 @@ static int io_init_req(struct io_ring_ctx *ctx, struct io_kiocb *req,
 
 	personality = READ_ONCE(sqe->personality);
 	if (personality) {
-		int ret;
-
 		req->creds = xa_load(&ctx->personalities, personality);
 		if (!req->creds)
 			return io_init_fail_req(req, -EINVAL);
@@ -2063,7 +2061,13 @@ static int io_init_req(struct io_ring_ctx *ctx, struct io_kiocb *req,
 		io_req_set_flags(req, REQ_F_CREDS);
 	}
 
-	return def->prep(req, sqe);
+	ret = def->prep(req, sqe);
+	if (unlikely(ret))
+		return ret;
+	/* req->flags may not match the SQE anymore, pass the original flags */
+	if (unlikely(ctx->bpf_filters))
+		ret = io_uring_run_bpf_filters(ctx->bpf_filters, req, sqe_flags);
+	return ret;
 }
 
 static __cold int io_submit_fail_init(const struct io_uring_sqe *sqe,
@@ -2113,12 +2117,6 @@ static inline int io_submit_sqe(struct io_ring_ctx *ctx, struct io_kiocb *req,
 	ret = io_init_req(ctx, req, sqe, left);
 	if (unlikely(ret))
 		return io_submit_fail_init(sqe, req, ret);
-
-	if (unlikely(ctx->bpf_filters)) {
-		ret = io_uring_run_bpf_filters(ctx->bpf_filters, req);
-		if (ret)
-			return io_submit_fail_init(sqe, req, ret);
-	}
 
 	trace_io_uring_submit_req(req);
 
