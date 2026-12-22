@@ -18,12 +18,14 @@ struct io_notif_data {
 	struct io_notif_data	*head;
 
 	unsigned		account_pages;
+	u32			gen;
 	bool			zc_report;
 	bool			zc_used;
 	bool			zc_copied;
 };
 
 struct io_kiocb *io_alloc_notif(struct io_ring_ctx *ctx);
+void io_notif_work(struct work_struct *work);
 void io_tx_ubuf_complete(struct sk_buff *skb, struct ubuf_info *uarg,
 			 bool success);
 

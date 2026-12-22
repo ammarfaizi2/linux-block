@@ -645,6 +645,24 @@ static s64 tctx_inflight(struct io_uring_task *tctx, bool tracked)
 }
 
 /*
+ * Requests in flight without the pending zero-copy notifications. Those can't
+ * be canceled, and complete only when the network peer lets them, so nobody
+ * waits for them. Each holds a reference to the task, and with it to the tctx.
+ */
+static s64 tctx_inflight_cancelable(struct io_uring_task *tctx)
+{
+	s64 inflight = tctx_inflight(tctx, false);
+
+	/*
+	 * In this order, a notification that completes meanwhile may be counted
+	 * as a request to wait for, but doesn't hide one. Pairs with the barrier
+	 * in io_notif_tw_complete().
+	 */
+	smp_rmb();
+	return inflight - atomic_read(&tctx->nr_notifs);
+}
+
+/*
  * If true, whole thread group is exiting, at which point no task is left that
  * can reap completions and care about requests in-flight.
  */
@@ -667,7 +685,7 @@ static s64 tctx_inflight_exit(struct io_uring_task *tctx)
 	 * of other tasks aren't part of our count. The caller re-evaluates
 	 * until done.
 	 */
-	inflight = tctx_inflight(tctx, false) - atomic_read(&tctx->nr_notifs);
+	inflight = tctx_inflight_cancelable(tctx);
 	xa_for_each(&tctx->xa, index, node) {
 		/* the sqpoll thread cancels its own requests */
 		if (node->ctx->sq_data)
@@ -679,13 +697,30 @@ static s64 tctx_inflight_exit(struct io_uring_task *tctx)
 }
 
 static bool io_tctx_cancel_done(struct io_uring_task *tctx, bool cancel_all,
-				bool group_exit)
+				bool group_exit, bool sqpoll)
 {
-	if (cancel_all)
+	/* nobody else runs the task_work that completes its notifications */
+	if (sqpoll)
 		return !tctx_inflight(tctx, false);
+	if (cancel_all)
+		return tctx_inflight_cancelable(tctx) <= 0;
 	if (tctx_inflight(tctx, true))
 		return false;
 	return !group_exit || tctx_inflight_exit(tctx) <= 0;
+}
+
+/*
+ * Don't take the pending notifications along into the program that execve() is
+ * about to start. From here on their rings complete them, see
+ * io_tx_ubuf_complete(). Those that have been queued as task_work are run here,
+ * wait for the ones that are just about to.
+ */
+static __cold void io_tctx_leave_notifs(struct io_uring_task *tctx)
+{
+	WRITE_ONCE(tctx->notif_gen, tctx->notif_gen + 1);
+	synchronize_rcu();
+	io_run_task_work();
+	io_uring_drop_tctx_refs(current);
 }
 
 /*
@@ -737,7 +772,7 @@ __cold void io_uring_cancel_generic(bool cancel_all, struct io_sq_data *sqd)
 		io_uring_drop_tctx_refs(current);
 		/* read completions before checking for them, and cancelations */
 		inflight = tctx_inflight(tctx, false);
-		if (io_tctx_cancel_done(tctx, cancel_all, group_exit))
+		if (io_tctx_cancel_done(tctx, cancel_all, group_exit, sqd))
 			break;
 
 		if (!sqd) {
@@ -823,12 +858,19 @@ end_wait:
 
 	io_uring_clean_tctx(tctx);
 	if (cancel_all) {
+		if (atomic_read(&tctx->nr_notifs))
+			io_tctx_leave_notifs(tctx);
 		/*
 		 * We shouldn't run task_works after cancel, so just leave
 		 * ->in_cancel set for normal exit.
 		 */
 		atomic_dec(&tctx->in_cancel);
-		/* for exec all current's requests should be gone, kill tctx */
-		io_uring_free_tctx(current);
+		/*
+		 * For exec all that may be left of current's requests are
+		 * notifications. They still use the tctx, so keep it for them
+		 * and for the new program. Kill it if there are none.
+		 */
+		if (!tctx_inflight(tctx, false))
+			io_uring_free_tctx(current);
 	}
 }
