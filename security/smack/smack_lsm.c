@@ -5122,20 +5122,18 @@ static int smack_uring_cmd(struct io_uring_cmd *ioucmd)
 {
 	struct file *file = ioucmd->file;
 	struct smk_audit_info ad;
-	struct task_smack *tsp;
 	struct inode *inode;
 	int rc;
 
 	if (!file)
 		return -EINVAL;
 
-	tsp = smack_cred(file->f_cred);
 	inode = file_inode(file);
 
 	smk_ad_init(&ad, __func__, LSM_AUDIT_DATA_PATH);
 	smk_ad_setfield_u_fs_path(&ad, file->f_path);
-	rc = smk_tskacc(tsp, smk_of_inode(inode), MAY_READ, &ad);
-	rc = smk_bu_credfile(file->f_cred, file, MAY_READ, rc);
+	rc = smk_curacc(smk_of_inode(inode), MAY_READ, &ad);
+	rc = smk_bu_file(file, MAY_READ, rc);
 
 	return rc;
 }
