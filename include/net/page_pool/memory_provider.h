@@ -23,6 +23,11 @@ struct memory_provider_ops {
 	netmem_ref (*alloc_netmems)(struct page_pool *pool, gfp_t gfp);
 	bool (*release_netmem)(struct page_pool *pool, netmem_ref netmem);
 	int (*init)(struct page_pool *pool);
+	/* The driver destroys the pool, the device does not use its buffers
+	 * anymore. The stack may still hold some, ->destroy() follows when the
+	 * last one is back. May sleep.
+	 */
+	void (*detach)(struct page_pool *pool);
 	void (*destroy)(struct page_pool *pool);
 	int (*nl_fill)(void *mp_priv, struct sk_buff *rsp,
 		       struct netdev_rx_queue *rxq);

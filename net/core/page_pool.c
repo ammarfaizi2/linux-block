@@ -316,6 +316,15 @@ free_ptr_ring:
 	return err;
 }
 
+/* The driver is done with the pool, buffers may still be in flight in the
+ * stack. Called once for every pool that passed ->init().
+ */
+static void page_pool_mp_detach(struct page_pool *pool)
+{
+	if (pool->mp_ops && pool->mp_ops->detach)
+		pool->mp_ops->detach(pool);
+}
+
 static void page_pool_uninit(struct page_pool *pool)
 {
 	ptr_ring_cleanup(&pool->ring, NULL);
@@ -358,6 +367,7 @@ page_pool_create_percpu(const struct page_pool_params *params, int cpuid)
 	return pool;
 
 err_uninit:
+	page_pool_mp_detach(pool);
 	page_pool_uninit(pool);
 err_free:
 	pr_warn("%s() gave up with errno %d\n", __func__, err);
@@ -1173,16 +1183,19 @@ static void page_pool_scrub(struct page_pool *pool)
 			 * value of dma_sync (and thus perform a sync) have
 			 * finished before doing the unmapping below. Skip the
 			 * wait if the device doesn't actually need syncing, or
-			 * if there are no outstanding mapped pages.
+			 * if there are no outstanding mapped pages. Memory
+			 * providers map on their own, dma_mapped is empty then.
 			 */
 			if (dma_dev_need_sync(pool->p.dev) &&
-			    !xa_empty(&pool->dma_mapped))
+			    (pool->mp_ops || !xa_empty(&pool->dma_mapped)))
 				synchronize_net();
 		}
 
 		/* No page ref, dma-unmap only. */
 		xa_for_each(&pool->dma_mapped, id, ptr)
 			__page_pool_unmap_netmem_dma(pool, page_to_netmem((struct page *)ptr));
+
+		page_pool_mp_detach(pool);
 	}
 
 	/* No more consumers should exist, but producers could still

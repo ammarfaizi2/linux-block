@@ -77,6 +77,12 @@ struct io_zcrx_ifq {
 	refcount_t			refs;
 	/* counts userspace facing users like io_uring */
 	refcount_t			user_refs;
+	/*
+	 * Keeps the areas mapped: one for the queue until it is closed, and
+	 * one for each page pool until its driver destroys it.
+	 */
+	refcount_t			map_refs;
+	bool				queue_closed; /* protected by ->pp_lock */
 
 	/*
 	 * Page pool and net configuration lock, can be taken deeper in the
