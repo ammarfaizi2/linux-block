@@ -331,8 +331,13 @@ void io_disarm_next(struct io_kiocb *req)
 		link = req->link;
 		io_req_clear_flags(req, REQ_F_ARM_LTIMEOUT);
 		if (link && link->opcode == IORING_OP_LINK_TIMEOUT) {
+			int res = -ECANCELED;
+
+			/* a filter may have denied the timeout after its prep */
+			if (link->flags & REQ_F_FAIL)
+				res = link->cqe.res;
 			io_remove_next_linked(req);
-			io_req_queue_tw_complete(link, -ECANCELED);
+			io_req_queue_tw_complete(link, res);
 		}
 	} else if (req->flags & REQ_F_LINK_TIMEOUT) {
 		struct io_ring_ctx *ctx = req->ctx;
