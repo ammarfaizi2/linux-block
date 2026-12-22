@@ -148,7 +148,7 @@ static int io_tctx_install_node(struct io_ring_ctx *ctx,
 int __io_uring_add_tctx_node(struct io_ring_ctx *ctx)
 {
 	struct io_uring_task *tctx = current->io_uring;
-	bool new_tctx = false;
+	bool new_tctx = false, new_wq = false;
 	int ret;
 
 	if (unlikely(!tctx)) {
@@ -156,19 +156,29 @@ int __io_uring_add_tctx_node(struct io_ring_ctx *ctx)
 		if (IS_ERR(tctx))
 			return PTR_ERR(tctx);
 		new_tctx = true;
+		new_wq = true;
+	} else if (unlikely(!tctx->io_wq)) {
+		struct io_wq *wq;
 
-		if (data_race(ctx->int_flags) & IO_RING_F_IOWQ_LIMITS_SET) {
-			unsigned int limits[2];
+		/* left from before an execve(), which ended the io-wq */
+		wq = io_init_wq_offload(ctx, current);
+		if (IS_ERR(wq))
+			return PTR_ERR(wq);
+		tctx->io_wq = wq;
+		new_wq = true;
+	}
 
-			mutex_lock(&ctx->uring_lock);
-			limits[0] = ctx->iowq_limits[0];
-			limits[1] = ctx->iowq_limits[1];
-			mutex_unlock(&ctx->uring_lock);
+	if (new_wq && data_race(ctx->int_flags) & IO_RING_F_IOWQ_LIMITS_SET) {
+		unsigned int limits[2];
 
-			ret = io_wq_max_workers(tctx->io_wq, limits);
-			if (ret)
-				goto err_free;
-		}
+		mutex_lock(&ctx->uring_lock);
+		limits[0] = ctx->iowq_limits[0];
+		limits[1] = ctx->iowq_limits[1];
+		mutex_unlock(&ctx->uring_lock);
+
+		ret = io_wq_max_workers(tctx->io_wq, limits);
+		if (ret)
+			goto err_free;
 	}
 
 	/*

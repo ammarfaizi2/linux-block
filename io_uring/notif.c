@@ -36,8 +36,46 @@ static void io_notif_tw_complete(struct io_tw_req tw_req, io_tw_token_t tw)
 		nd = nd->next;
 		ctx->nr_notifs--;
 		atomic_dec(&notif->tctx->nr_notifs);
+		/*
+		 * Must be seen before the drop of ->inflight in io_put_task().
+		 * Pairs with the barrier in tctx_inflight_cancelable().
+		 */
+		smp_mb__after_atomic();
 		io_req_task_complete((struct io_tw_req){notif}, tw);
 	} while (nd);
+}
+
+/* completes what io_notif_work_add() has queued */
+__cold void io_notif_work(struct work_struct *work)
+{
+	struct io_ring_ctx *ctx = container_of(work, struct io_ring_ctx,
+					       notif_work);
+	struct llist_node *node = llist_del_all(&ctx->notif_list);
+	struct io_tw_state ts = { .cancel = true };
+	struct io_kiocb *notif, *tmp;
+
+	mutex_lock(&ctx->uring_lock);
+	llist_for_each_entry_safe(notif, tmp, node, io_task_work.node)
+		io_notif_tw_complete((struct io_tw_req){notif}, ts);
+	io_submit_flush_completions(ctx);
+	mutex_unlock(&ctx->uring_lock);
+	percpu_ref_put(&ctx->refs);
+}
+
+/*
+ * The notification has outlived the program that sent the data, its task runs
+ * another one now that must not be bothered with it. See io_tctx_leave_notifs().
+ * Let the ring complete it.
+ */
+static __cold void io_notif_work_add(struct io_kiocb *notif)
+{
+	struct io_ring_ctx *ctx = notif->ctx;
+
+	/* once it is on the list, it doesn't keep the ring for us any more */
+	percpu_ref_get(&ctx->refs);
+	llist_add(&notif->io_task_work.node, &ctx->notif_list);
+	if (!queue_work(system_dfl_wq, &ctx->notif_work))
+		percpu_ref_put(&ctx->refs);
 }
 
 void io_tx_ubuf_complete(struct sk_buff *skb, struct ubuf_info *uarg,
@@ -64,7 +102,15 @@ void io_tx_ubuf_complete(struct sk_buff *skb, struct ubuf_info *uarg,
 
 	tw_flags = nd->next ? 0 : IOU_F_TWQ_LAZY_WAKE;
 	notif->io_task_work.func = io_notif_tw_complete;
-	__io_req_task_work_add(notif, tw_flags);
+
+	/* pairs with the synchronize_rcu() in io_tctx_leave_notifs() */
+	guard(rcu)();
+	/* local work of a DEFER_TASKRUN ring doesn't interrupt anybody */
+	if (unlikely(nd->gen != READ_ONCE(notif->tctx->notif_gen)) &&
+	    !(notif->ctx->flags & IORING_SETUP_DEFER_TASKRUN))
+		io_notif_work_add(notif);
+	else
+		__io_req_task_work_add(notif, tw_flags);
 }
 
 int io_link_skb(struct sk_buff *skb, struct ubuf_info *uarg)
@@ -134,6 +180,7 @@ struct io_kiocb *io_alloc_notif(struct io_ring_ctx *ctx)
 	nd = io_notif_to_data(notif);
 	nd->zc_report = false;
 	nd->account_pages = 0;
+	nd->gen = notif->tctx->notif_gen;
 	nd->next = NULL;
 	nd->head = nd;
 

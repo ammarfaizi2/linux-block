@@ -143,6 +143,8 @@ struct io_br_sel {
 struct io_uring_task {
 	/* submission side */
 	int				cached_refs;
+	/* notifications of another generation aren't ours to complete */
+	u32				notif_gen;
 	const struct io_ring_ctx 	*last;
 	struct task_struct		*task;
 	struct io_wq			*io_wq;
@@ -550,6 +552,9 @@ struct io_ring_ctx {
 	unsigned			nr_req_allocated;
 	/* pending SEND_ZC notifications, protected by ->uring_lock */
 	unsigned			nr_notifs;
+	/* completes those that the sending task has left behind */
+	struct llist_head		notif_list;
+	struct work_struct		notif_work;
 
 #ifdef CONFIG_NET_RX_BUSY_POLL
 	struct list_head	napi_list;	/* track busy poll napi_id */
