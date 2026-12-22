@@ -462,8 +462,9 @@ void io_queue_iowq(struct io_kiocb *req)
 	 * of work it is depends on the file. If that fails, leave the error
 	 * handling to the worker.
 	 *
-	 * Not for a splice: whatever it writes to, it may wait for its input
-	 * for ever. It has to remain unbound work that isn't hashed.
+	 * A splice only gets its file below: whatever it writes to, it may wait
+	 * for its input for ever. It has to remain unbound work that isn't
+	 * hashed.
 	 */
 	if (req->opcode != IORING_OP_SPLICE)
 		io_assign_file(req, def, 0);
@@ -472,6 +473,8 @@ void io_queue_iowq(struct io_kiocb *req)
 
 	/* init ->work of the whole link before punting */
 	io_prep_async_link(req);
+	if (req->opcode == IORING_OP_SPLICE)
+		io_assign_file(req, def, 0);
 
 	/*
 	 * Not expected to happen, but if we do have a bug where this _can_
