@@ -968,6 +968,9 @@ int io_waitid_prep(struct io_kiocb *req, const struct io_uring_sqe *sqe)
 		/* WNOWAIT would report the same child over and over */
 		if (infop || uru || (iw->options & WNOWAIT))
 			return -EINVAL;
+		/* the last CQE may be about a child, and there has to be one */
+		if (req->flags & REQ_F_CQE_SKIP)
+			return -EINVAL;
 		if (!(iw->flags & IORING_WAITID_CQE32) &&
 		    !(req->flags & REQ_F_BUFFER_SELECT))
 			return -EINVAL;
