@@ -199,7 +199,9 @@ int __io_run_task_work(void)
 			__set_current_state(TASK_RUNNING);
 			resume_user_mode_work(NULL);
 		}
-		if (current->io_uring) {
+		/* the caller may be about to sleep, only stop that for work */
+		if (current->io_uring &&
+		    !mpscq_empty(&current->io_uring->task_list)) {
 			unsigned int count = 0;
 
 			__set_current_state(TASK_RUNNING);
