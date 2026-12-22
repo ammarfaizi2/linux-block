@@ -239,9 +239,14 @@ static int io_import_umem(struct io_zcrx_ifq *ifq,
 	if (IS_ERR(pages))
 		return PTR_ERR(pages);
 
-	ret = sg_alloc_table_from_pages(&mem->page_sg_table, pages, nr_pages,
-					0, (unsigned long)nr_pages << PAGE_SHIFT,
-					GFP_KERNEL_ACCOUNT);
+	/*
+	 * Contiguous pages are merged up to the maximum segment size. Keep it
+	 * a power of two, or a split makes large rx buffers impossible.
+	 */
+	ret = sg_alloc_table_from_pages_segment(&mem->page_sg_table, pages,
+						nr_pages, 0,
+						(unsigned long)nr_pages << PAGE_SHIFT,
+						SZ_2G, GFP_KERNEL_ACCOUNT);
 	if (ret)
 		goto out_err;
 
