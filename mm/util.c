@@ -231,6 +231,22 @@ void *memdup_user(const void __user *src, size_t len)
 }
 EXPORT_SYMBOL(memdup_user);
 
+static void *__vmemdup_user(const void __user *src, size_t len, gfp_t gfp)
+{
+	void *p;
+
+	p = kmem_buckets_valloc(user_buckets, len, gfp);
+	if (!p)
+		return ERR_PTR(-ENOMEM);
+
+	if (copy_from_user(p, src, len)) {
+		kvfree(p);
+		return ERR_PTR(-EFAULT);
+	}
+
+	return p;
+}
+
 /**
  * vmemdup_user - duplicate memory region from user space
  *
@@ -242,20 +258,26 @@ EXPORT_SYMBOL(memdup_user);
  */
 void *vmemdup_user(const void __user *src, size_t len)
 {
-	void *p;
-
-	p = kmem_buckets_valloc(user_buckets, len, GFP_USER);
-	if (!p)
-		return ERR_PTR(-ENOMEM);
-
-	if (copy_from_user(p, src, len)) {
-		kvfree(p);
-		return ERR_PTR(-EFAULT);
-	}
-
-	return p;
+	return __vmemdup_user(src, len, GFP_USER);
 }
 EXPORT_SYMBOL(vmemdup_user);
+
+/**
+ * vmemdup_user_account - duplicate memory region from user space, charged
+ *
+ * @src: source address in user space
+ * @len: number of bytes to copy
+ *
+ * Same as vmemdup_user(), but the memory is charged to the memory cgroup of
+ * the caller. For copies that can stay around after the system call.
+ *
+ * Return: an ERR_PTR() on failure.  Result may be not
+ * physically contiguous.  Use kvfree() to free.
+ */
+void *vmemdup_user_account(const void __user *src, size_t len)
+{
+	return __vmemdup_user(src, len, GFP_USER | __GFP_ACCOUNT);
+}
 
 /**
  * strndup_user - duplicate an existing string from user space

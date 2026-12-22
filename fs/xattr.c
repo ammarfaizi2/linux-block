@@ -678,7 +678,8 @@ int setxattr_copy(const char __user *name, struct kernel_xattr_ctx *ctx)
 		if (ctx->size > XATTR_SIZE_MAX)
 			return -E2BIG;
 
-		ctx->kvalue = vmemdup_user(ctx->cvalue, ctx->size);
+		/* an io_uring request keeps it for as long as it waits */
+		ctx->kvalue = vmemdup_user_account(ctx->cvalue, ctx->size);
 		if (IS_ERR(ctx->kvalue)) {
 			error = PTR_ERR(ctx->kvalue);
 			ctx->kvalue = NULL;
