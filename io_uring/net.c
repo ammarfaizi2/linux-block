@@ -190,6 +190,47 @@ static bool io_net_recv_retry(struct socket *sock, int flags)
 	return sock->type == SOCK_STREAM || sock->sk->sk_family == AF_ALG;
 }
 
+/* The error that a retry after a partial transfer may take off the socket. */
+static int io_net_pending_error(struct io_sr_msg *sr, struct socket *sock)
+{
+	return sr->done_io ? READ_ONCE(sock->sk->sk_err) : 0;
+}
+
+/*
+ * A retry that fails completes the request with what the earlier attempts have
+ * transferred, its own error isn't reported. If it's the error of the socket,
+ * the protocol has cleared it by now, and a connection that was reset looks
+ * like a clean end of stream to the next request. Put it back, that's where a
+ * short recv(2) or send(2) leaves it. recvmmsg(2) does the same, and doesn't
+ * hold the socket lock for it either.
+ *
+ * An error of the attempt itself must not get there, -EFAULT or the -EIO of a
+ * TLS control record for example, it would fail requests that have nothing to
+ * do with it. @pending is the socket error from before the attempt. Attempts
+ * from io-wq may sleep, so the connection can also break during one. The errors
+ * of that are never those of an attempt.
+ */
+static void io_net_restore_error(struct io_sr_msg *sr, struct socket *sock,
+				 int pending, int ret)
+{
+	if (!sr->done_io || ret >= 0)
+		return;
+
+	switch (ret) {
+	case -ECONNRESET:
+	case -ECONNABORTED:
+	case -ETIMEDOUT:
+	case -EHOSTUNREACH:
+	case -ENETUNREACH:
+		break;
+	default:
+		if (ret != -pending)
+			return;
+	}
+	/* don't replace an error that came in since */
+	cmpxchg(&sock->sk->sk_err, 0, -ret);
+}
+
 static void io_netmsg_iovec_free(struct io_async_msghdr *kmsg)
 {
 	if (kmsg->vec.iovec)
@@ -619,7 +660,7 @@ int io_sendmsg(struct io_kiocb *req, unsigned int issue_flags)
 	unsigned flags;
 	size_t controllen;
 	int min_ret = 0;
-	int ret;
+	int ret, sk_err;
 
 	sock = sock_from_file(req->file);
 	if (unlikely(!sock))
@@ -638,6 +679,7 @@ int io_sendmsg(struct io_kiocb *req, unsigned int issue_flags)
 	kmsg->msg.msg_control_user = sr->msg_control;
 	controllen = kmsg->msg.msg_controllen;
 
+	sk_err = io_net_pending_error(sr, sock);
 	ret = __sys_sendmsg_sock(sock, &kmsg->msg, flags);
 	/* compat cmsg conversion changes it, restore it for a retry */
 	kmsg->msg.msg_controllen = controllen;
@@ -651,6 +693,7 @@ int io_sendmsg(struct io_kiocb *req, unsigned int issue_flags)
 			sr->done_io += ret;
 			return -EAGAIN;
 		}
+		io_net_restore_error(sr, sock, sk_err, ret);
 		if (ret == -ERESTARTSYS)
 			ret = -EINTR;
 		req_set_fail(req);
@@ -721,7 +764,7 @@ int io_send(struct io_kiocb *req, unsigned int issue_flags)
 	struct socket *sock;
 	unsigned flags;
 	int min_ret = 0;
-	int ret;
+	int ret, sk_err;
 
 	sock = sock_from_file(req->file);
 	if (unlikely(!sock))
@@ -770,6 +813,7 @@ retry_bundle:
 
 	flags &= ~MSG_INTERNAL_SENDMSG_FLAGS;
 	msg->msg_flags = flags;
+	sk_err = io_net_pending_error(sr, sock);
 	ret = sock_sendmsg(sock, msg);
 	if (ret < min_ret) {
 		if (ret == -EAGAIN && (issue_flags & IO_URING_F_NONBLOCK))
@@ -787,6 +831,7 @@ retry_bundle:
 			io_apoll_reset_retries(req);
 			return io_net_kbuf_recyle(req, sel.buf_list, kmsg, ret);
 		}
+		io_net_restore_error(sr, sock, sk_err, ret);
 		if (ret == -ERESTARTSYS)
 			ret = -EINTR;
 		req_set_fail(req);
@@ -1154,6 +1199,7 @@ int io_recvmsg(struct io_kiocb *req, unsigned int issue_flags)
 	void __user *control;
 	size_t controllen;
 	int consumed = 0;
+	int sk_err;
 	size_t len;
 
 	sock = sock_from_file(req->file);
@@ -1188,6 +1234,7 @@ retry_multishot:
 		iov_iter_ubuf(&kmsg->msg.msg_iter, ITER_DEST, sel.addr, len);
 	}
 
+	sk_err = io_net_pending_error(sr, sock);
 	kmsg->msg.msg_get_inq = 1;
 	kmsg->msg.msg_inq = -1;
 	control = kmsg->msg.msg_control_user;
@@ -1232,6 +1279,7 @@ retry_multishot:
 			kmsg->uaddr = NULL;
 			return io_net_kbuf_recyle(req, sel.buf_list, kmsg, ret);
 		}
+		io_net_restore_error(sr, sock, sk_err, ret);
 		if (ret == -ERESTARTSYS)
 			ret = -EINTR;
 		req_set_fail(req);
@@ -1344,6 +1392,7 @@ int io_recv(struct io_kiocb *req, unsigned int issue_flags)
 	bool mshot_finished;
 	unsigned int mshot_bytes = 0;
 	size_t len = 0;
+	int sk_err;
 
 	sock = sock_from_file(req->file);
 	if (unlikely(!sock))
@@ -1392,6 +1441,7 @@ retry_multishot:
 	if (flags & MSG_WAITALL)
 		min_ret = iov_iter_count(&kmsg->msg.msg_iter);
 
+	sk_err = io_net_pending_error(sr, sock);
 	ret = sock_recvmsg(sock, &kmsg->msg, flags);
 	if (ret < min_ret) {
 		if (ret == -EAGAIN && force_nonblock) {
@@ -1419,6 +1469,7 @@ retry_multishot:
 			sr->done_io += ret;
 			return io_net_kbuf_recyle(req, sel.buf_list, kmsg, ret);
 		}
+		io_net_restore_error(sr, sock, sk_err, ret);
 		if (ret == -ERESTARTSYS)
 			ret = -EINTR;
 		req_set_fail(req);
@@ -1709,7 +1760,7 @@ int io_sendmsg_zc(struct io_kiocb *req, unsigned int issue_flags)
 	struct io_async_msghdr *kmsg = req->async_data;
 	struct socket *sock;
 	unsigned msg_flags;
-	int ret, min_ret = 0;
+	int ret, sk_err, min_ret = 0;
 
 	sock = sock_from_file(req->file);
 	if (unlikely(!sock))
@@ -1733,6 +1784,7 @@ int io_sendmsg_zc(struct io_kiocb *req, unsigned int issue_flags)
 		min_ret = iov_iter_count(&kmsg->msg.msg_iter);
 
 	kmsg->msg.msg_ubuf = &io_notif_to_data(sr->notif)->uarg;
+	sk_err = io_net_pending_error(sr, sock);
 
 	if (req->opcode == IORING_OP_SEND_ZC) {
 		msg_flags &= ~MSG_INTERNAL_SENDMSG_FLAGS;
@@ -1755,6 +1807,7 @@ int io_sendmsg_zc(struct io_kiocb *req, unsigned int issue_flags)
 			sr->done_io += ret;
 			return -EAGAIN;
 		}
+		io_net_restore_error(sr, sock, sk_err, ret);
 		if (ret == -ERESTARTSYS)
 			ret = -EINTR;
 		req_set_fail(req);
