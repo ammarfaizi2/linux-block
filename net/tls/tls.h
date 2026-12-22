@@ -176,6 +176,9 @@ int tls_tx_records(struct sock *sk, int flags);
 void tls_sw_write_space(struct sock *sk, struct tls_context *ctx);
 void tls_device_write_space(struct sock *sk, struct tls_context *ctx);
 
+int tls_tx_lock(struct sock *sk, struct tls_context *ctx, int flags);
+void tls_tx_unlock(struct sock *sk, struct tls_context *ctx);
+
 int tls_process_cmsg(struct sock *sk, struct msghdr *msg,
 		     unsigned char *record_type);
 int decrypt_skb(struct sock *sk, struct scatterlist *sgout);

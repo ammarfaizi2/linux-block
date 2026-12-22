@@ -136,6 +136,53 @@ void update_sk_prot(struct sock *sk, struct tls_context *ctx)
 		   &tls_proto_ops[ip_ver][ctx->tx_conf][ctx->rx_conf]);
 }
 
+/* Take tx_lock and the socket lock.
+ *
+ * The owner of tx_lock has the socket lock as well, unless it sleeps until the
+ * peer has read enough. That can take forever, so a non-blocking sender takes
+ * the socket lock first, as in TCP, and doesn't wait for tx_lock.
+ */
+int tls_tx_lock(struct sock *sk, struct tls_context *ctx, int flags)
+{
+	int ret;
+
+	if (!(flags & MSG_DONTWAIT)) {
+		ret = mutex_lock_interruptible(&ctx->tx_lock);
+		if (!ret)
+			lock_sock(sk);
+		return ret;
+	}
+
+	lock_sock(sk);
+	if (mutex_trylock(&ctx->tx_lock))
+		return 0;
+
+	if (sk->sk_err || sk->sk_shutdown & SEND_SHUTDOWN) {
+		ret = sk_stream_error(sk, flags, -EPIPE);
+	} else {
+		/* The owner needs the socket lock to go on, and sees this */
+		set_bit(TLS_TX_LOCK_CONTENDED, &ctx->flags);
+		ret = -EAGAIN;
+	}
+	release_sock(sk);
+	return ret;
+}
+
+/* Release both. A sender that was turned away waits for EPOLLOUT, which may be
+ * edge triggered, and the socket can be writable all along. So report it here,
+ * or have TCP do it once there is space.
+ */
+void tls_tx_unlock(struct sock *sk, struct tls_context *ctx)
+{
+	mutex_unlock(&ctx->tx_lock);
+	if (unlikely(test_bit(TLS_TX_LOCK_CONTENDED, &ctx->flags))) {
+		clear_bit(TLS_TX_LOCK_CONTENDED, &ctx->flags);
+		sk_set_nospace(sk);
+		READ_ONCE(sk->sk_write_space)(sk);
+	}
+	release_sock(sk);
+}
+
 int wait_on_pending_writer(struct sock *sk, long *timeo)
 {
 	DEFINE_WAIT_FUNC(wait, woken_wake_function);
@@ -394,6 +441,25 @@ static void tls_sk_proto_close(struct sock *sk, long timeout)
 		tls_ctx_free(sk, ctx);
 }
 
+static __poll_t tls_sk_poll_tx(struct file *file, struct socket *sock,
+			       struct poll_table_struct *wait)
+{
+	struct sock *sk = sock->sk;
+	struct tls_context *ctx = tls_get_ctx(sk);
+	__poll_t mask;
+
+	mask = tcp_poll(file, sock, wait);
+
+	/* Another try would only get -EAGAIN again. tls_tx_unlock() clears the
+	 * flag and wakes us up if there is space.
+	 */
+	if (unlikely(test_bit(TLS_TX_LOCK_CONTENDED, &ctx->flags)) &&
+	    !(READ_ONCE(sk->sk_shutdown) & SEND_SHUTDOWN))
+		mask &= ~(EPOLLOUT | EPOLLWRNORM);
+
+	return mask;
+}
+
 static __poll_t tls_sk_poll(struct file *file, struct socket *sock,
 			    struct poll_table_struct *wait)
 {
@@ -404,7 +470,7 @@ static __poll_t tls_sk_poll(struct file *file, struct socket *sock,
 	u8 shutdown;
 	int state;
 
-	mask = tcp_poll(file, sock, wait);
+	mask = tls_sk_poll_tx(file, sock, wait);
 
 	state = inet_sk_state_load(sk);
 	shutdown = READ_ONCE(sk->sk_shutdown);
@@ -893,13 +959,11 @@ static int do_tls_setsockopt(struct sock *sk, int optname, sockptr_t optval,
 	case TLS_TX_MAX_PAYLOAD_LEN:
 		ctx = tls_get_ctx(sk);
 		/* Senders sleep with tx_lock held, so take it interruptible */
-		rc = mutex_lock_interruptible(&ctx->tx_lock);
+		rc = tls_tx_lock(sk, ctx, 0);
 		if (rc)
 			break;
-		lock_sock(sk);
 		rc = do_tls_setsockopt_tx_payload_len(sk, optval, optlen);
-		release_sock(sk);
-		mutex_unlock(&ctx->tx_lock);
+		tls_tx_unlock(sk, ctx);
 		break;
 	default:
 		rc = -ENOPROTOOPT;
@@ -956,6 +1020,7 @@ static void build_proto_ops(struct proto_ops ops[TLS_NUM_CONFIG][TLS_NUM_CONFIG]
 
 	ops[TLS_SW  ][TLS_BASE] = ops[TLS_BASE][TLS_BASE];
 	ops[TLS_SW  ][TLS_BASE].splice_eof	= tls_sw_splice_eof;
+	ops[TLS_SW  ][TLS_BASE].poll		= tls_sk_poll_tx;
 
 	ops[TLS_BASE][TLS_SW  ] = ops[TLS_BASE][TLS_BASE];
 	ops[TLS_BASE][TLS_SW  ].splice_read	= tls_sw_splice_read;
@@ -969,6 +1034,7 @@ static void build_proto_ops(struct proto_ops ops[TLS_NUM_CONFIG][TLS_NUM_CONFIG]
 
 #ifdef CONFIG_TLS_DEVICE
 	ops[TLS_HW  ][TLS_BASE] = ops[TLS_BASE][TLS_BASE];
+	ops[TLS_HW  ][TLS_BASE].poll		= tls_sk_poll_tx;
 
 	ops[TLS_HW  ][TLS_SW  ] = ops[TLS_BASE][TLS_SW  ];
 

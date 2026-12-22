@@ -1037,13 +1037,11 @@ int tls_sw_sendmsg(struct sock *sk, struct msghdr *msg, size_t size)
 			       MSG_SENDPAGE_NOPOLICY))
 		return -EOPNOTSUPP;
 
-	ret = mutex_lock_interruptible(&tls_ctx->tx_lock);
+	ret = tls_tx_lock(sk, tls_ctx, msg->msg_flags);
 	if (ret)
 		return ret;
-	lock_sock(sk);
 	ret = tls_sw_sendmsg_locked(sk, msg, size);
-	release_sock(sk);
-	mutex_unlock(&tls_ctx->tx_lock);
+	tls_tx_unlock(sk, tls_ctx);
 	return ret;
 }
 
@@ -1104,8 +1102,7 @@ retry:
 	}
 
 unlock:
-	release_sock(sk);
-	mutex_unlock(&tls_ctx->tx_lock);
+	tls_tx_unlock(sk, tls_ctx);
 }
 
 /* When has_copied is true the caller has already moved bytes to
@@ -2466,12 +2463,18 @@ static void tx_work_handler(struct work_struct *work)
 	if (!test_and_clear_bit(BIT_TX_SCHEDULED, &ctx->tx_bitmask))
 		return;
 
+	/* In this order a non-blocking sender never finds tx_lock taken by us,
+	 * it just waits for the socket lock.
+	 */
+	lock_sock(sk);
 	if (mutex_trylock(&tls_ctx->tx_lock)) {
-		lock_sock(sk);
 		tls_tx_records(sk, -1);
-		release_sock(sk);
-		mutex_unlock(&tls_ctx->tx_lock);
-	} else if (!test_and_set_bit(BIT_TX_SCHEDULED, &ctx->tx_bitmask)) {
+		tls_tx_unlock(sk, tls_ctx);
+		return;
+	}
+	release_sock(sk);
+
+	if (!test_and_set_bit(BIT_TX_SCHEDULED, &ctx->tx_bitmask)) {
 		/* Someone is holding the tx_lock, they will likely run Tx
 		 * and cancel the work on their way out of the lock section.
 		 * Schedule a long delay just in case.
