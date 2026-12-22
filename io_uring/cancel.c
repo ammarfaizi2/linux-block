@@ -231,7 +231,8 @@ static int __io_async_cancel(struct io_cancel_data *cd,
 		return nr;
 	/*
 	 * The worker may be done with the work that was found running, and
-	 * flagged, above. That isn't the same as not having found it.
+	 * flagged, above. Or it was a futex or waitid request that waits for
+	 * its task work. That isn't the same as not having found it.
 	 */
 	if (ret == -ENOENT && cd->running)
 		ret = -EALREADY;
@@ -451,8 +452,10 @@ int io_cancel_remove(struct io_ring_ctx *ctx, struct io_cancel_data *cd,
 		if (!io_cancel_req_match(req, cd))
 			continue;
 		/* it is being completed, another one may still be waiting */
-		if (!cancel(req))
+		if (!cancel(req)) {
+			cd->running = true;
 			continue;
+		}
 		nr++;
 		if (!(cd->flags & IORING_ASYNC_CANCEL_ALL))
 			break;
