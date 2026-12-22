@@ -377,7 +377,7 @@ static __cold int io_register_iowq_max_workers(struct io_ring_ctx *ctx,
 			 */
 			refcount_inc(&sqd->refs);
 			mutex_unlock(&ctx->uring_lock);
-			mutex_lock(&sqd->lock);
+			io_sq_thread_park(sqd);
 			mutex_lock(&ctx->uring_lock);
 			tsk = sqpoll_task_locked(sqd);
 			if (tsk)
@@ -404,7 +404,7 @@ static __cold int io_register_iowq_max_workers(struct io_ring_ctx *ctx,
 
 	if (sqd) {
 		mutex_unlock(&ctx->uring_lock);
-		mutex_unlock(&sqd->lock);
+		io_sq_thread_unpark(sqd);
 		io_put_sq_data(sqd);
 		mutex_lock(&ctx->uring_lock);
 	}
@@ -433,7 +433,7 @@ static __cold int io_register_iowq_max_workers(struct io_ring_ctx *ctx,
 err:
 	if (sqd) {
 		mutex_unlock(&ctx->uring_lock);
-		mutex_unlock(&sqd->lock);
+		io_sq_thread_unpark(sqd);
 		io_put_sq_data(sqd);
 		mutex_lock(&ctx->uring_lock);
 	}
