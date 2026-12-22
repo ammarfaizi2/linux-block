@@ -231,6 +231,30 @@ static void io_net_restore_error(struct io_sr_msg *sr, struct socket *sock,
 	cmpxchg(&sock->sk->sk_err, 0, -ret);
 }
 
+/*
+ * A send with MSG_FASTOPEN connects as well. Without a cookie for the host, no
+ * data goes out with the SYN: a non-blocking attempt has sent nothing and fails
+ * with -EINPROGRESS. Wait for the connection and send then, like a blocking
+ * send does.
+ *
+ * The flag is only for the attempt that starts the connect. Asking for another
+ * one fails, with -EALREADY or -EISCONN.
+ */
+static int io_send_fastopen(struct io_kiocb *req, int ret,
+			    unsigned int issue_flags)
+{
+	struct io_sr_msg *sr = io_kiocb_to_cmd(req, struct io_sr_msg);
+
+	if (ret < 0 && ret != -EINPROGRESS)
+		return ret;
+
+	sr->msg_flags &= ~MSG_FASTOPEN;
+	if (ret == -EINPROGRESS && (issue_flags & IO_URING_F_NONBLOCK) &&
+	    !(req->flags & REQ_F_NOWAIT))
+		return -EAGAIN;
+	return ret;
+}
+
 static void io_netmsg_iovec_free(struct io_async_msghdr *kmsg)
 {
 	if (kmsg->vec.iovec)
@@ -683,6 +707,7 @@ int io_sendmsg(struct io_kiocb *req, unsigned int issue_flags)
 	ret = __sys_sendmsg_sock(sock, &kmsg->msg, flags);
 	/* compat cmsg conversion changes it, restore it for a retry */
 	kmsg->msg.msg_controllen = controllen;
+	ret = io_send_fastopen(req, ret, issue_flags);
 
 	if (ret < min_ret) {
 		if (ret == -EAGAIN && (issue_flags & IO_URING_F_NONBLOCK))
@@ -791,11 +816,11 @@ int io_send(struct io_kiocb *req, unsigned int issue_flags)
 		}
 	}
 
+retry_bundle:
 	flags = sr->msg_flags;
 	if (issue_flags & IO_URING_F_NONBLOCK)
 		flags |= MSG_DONTWAIT;
 
-retry_bundle:
 	sel.buf_list = NULL;
 	if (io_do_buffer_select(req)) {
 		ret = io_send_select_buffer(req, issue_flags, &sel, kmsg);
@@ -815,6 +840,7 @@ retry_bundle:
 	msg->msg_flags = flags;
 	sk_err = io_net_pending_error(sr, sock);
 	ret = sock_sendmsg(sock, msg);
+	ret = io_send_fastopen(req, ret, issue_flags);
 	if (ret < min_ret) {
 		if (ret == -EAGAIN && (issue_flags & IO_URING_F_NONBLOCK))
 			return -EAGAIN;
@@ -1798,6 +1824,7 @@ int io_sendmsg_zc(struct io_kiocb *req, unsigned int issue_flags)
 		/* compat cmsg conversion changes it, restore it for a retry */
 		kmsg->msg.msg_controllen = controllen;
 	}
+	ret = io_send_fastopen(req, ret, issue_flags);
 
 	if (unlikely(ret < min_ret)) {
 		if (ret == -EAGAIN && (issue_flags & IO_URING_F_NONBLOCK))
