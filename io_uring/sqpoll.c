@@ -236,8 +236,8 @@ static int __io_sq_thread(struct io_ring_ctx *ctx, struct io_sq_data *sqd,
 
 		io_sq_start_worktime(ist);
 
-		if (ctx->sq_creds != current_cred())
-			creds = override_creds(ctx->sq_creds);
+		if (ctx->creds != current_cred())
+			creds = override_creds(ctx->creds);
 
 		mutex_lock(&ctx->uring_lock);
 		if (!list_empty(&ctx->iopoll_list))
@@ -545,7 +545,6 @@ __cold int io_sq_offload_create(struct io_ring_ctx *ctx,
 			goto err;
 		}
 
-		ctx->sq_creds = get_current_cred();
 		ctx->sq_data = sqd;
 		ctx->sq_thread_idle = msecs_to_jiffies(p->sq_thread_idle);
 		if (!ctx->sq_thread_idle)

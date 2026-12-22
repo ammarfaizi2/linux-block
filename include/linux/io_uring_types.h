@@ -489,7 +489,8 @@ struct io_ring_ctx {
 	struct io_alloc_cache	futex_cache;
 #endif
 
-	const struct cred	*sq_creds;	/* cred used for __io_sq_thread() */
+	/* creds of the task that set up the ring, see io_req_creds() */
+	const struct cred	*creds;
 	struct io_sq_data	*sq_data;	/* if using sq thread polling */
 
 	struct wait_queue_head	sqo_sq_wait;
