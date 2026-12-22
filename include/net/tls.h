@@ -138,6 +138,7 @@ struct tls_sw_context_rx {
 	u8 async_capable:1;
 	u8 zc_capable:1;
 	u8 reader_contended:1;
+	u8 rx_rec_taken:1;	/* reader took a record from the strparser */
 	bool key_update_pending;
 	u8 empty_run;
 
