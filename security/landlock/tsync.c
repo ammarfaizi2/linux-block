@@ -350,6 +350,20 @@ static void tsync_works_release(struct tsync_works *s)
 }
 
 /*
+ * tsync_skip_thread - is this a thread that doesn't have to be restricted?
+ *
+ * The threads that io_uring creates in the process issue each request with the
+ * credentials that were taken when it was submitted, or when an SQPOLL ring was
+ * set up, never with their own.  There is nothing to update, and waiting for
+ * them can deadlock: an exiting thread waits for its io-wq workers to exit, in
+ * a place where it can't run the task work that they would wait for.
+ */
+static bool tsync_skip_thread(const struct task_struct *thread)
+{
+	return thread->flags & (PF_EXITING | PF_IO_WORKER);
+}
+
+/*
  * count_additional_threads - counts the sibling threads that are not in works
  */
 static size_t count_additional_threads(const struct tsync_works *works)
@@ -366,8 +380,8 @@ static size_t count_additional_threads(const struct tsync_works *works)
 		if (thread == caller)
 			continue;
 
-		/* Skip exited threads. */
-		if (thread->flags & PF_EXITING)
+		/* Skip exited threads and those of io_uring. */
+		if (tsync_skip_thread(thread))
 			continue;
 
 		/* Skip threads that we have already seen. */
@@ -407,8 +421,8 @@ static bool schedule_task_work(struct tsync_works *works,
 		if (thread == caller)
 			continue;
 
-		/* Skip exited threads. */
-		if (thread->flags & PF_EXITING)
+		/* Skip exited threads and those of io_uring. */
+		if (tsync_skip_thread(thread))
 			continue;
 
 		/* Skip threads that we already looked at. */
