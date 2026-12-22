@@ -239,6 +239,7 @@ static noinline int __io_cqring_wait(struct io_ring_ctx *ctx, int min_events,
 	iowq.cq_min_tail = READ_ONCE(rings->cq.tail);
 	nr_wait = (int) iowq.cq_tail - READ_ONCE(rings->cq.tail);
 	iowq.nr_timeouts = atomic_read(&ctx->cq_timeouts);
+	iowq.nr_timeouts_skipped = READ_ONCE(ctx->cq_timeouts_skipped);
 	iowq.hit_timeout = 0;
 	iowq.min_timeout = ext_arg.min_time;
 	iowq.timeout = KTIME_MAX;

@@ -174,7 +174,7 @@ static void io_timeout_complete(struct io_tw_req tw_req, io_tw_token_t tw)
 	/* failing the request clears the flag, see req_set_fail() */
 	if (req->flags & REQ_F_CQE_SKIP) {
 		raw_spin_lock_irq(&ctx->timeout_lock);
-		ctx->cq_timeouts_skipped++;
+		WRITE_ONCE(ctx->cq_timeouts_skipped, ctx->cq_timeouts_skipped + 1);
 		raw_spin_unlock_irq(&ctx->timeout_lock);
 	}
 
@@ -261,7 +261,8 @@ __cold void io_flush_timeouts(struct io_ring_ctx *ctx)
 		/* completes with 0, so the CQE is skipped if that was asked for */
 		if (io_kill_timeout(req, &list) &&
 		    (req->flags & REQ_F_CQE_SKIP))
-			ctx->cq_timeouts_skipped++;
+			WRITE_ONCE(ctx->cq_timeouts_skipped,
+				   ctx->cq_timeouts_skipped + 1);
 	}
 	ctx->cq_last_tm_flush = seq;
 	raw_spin_unlock_irq(&ctx->timeout_lock);

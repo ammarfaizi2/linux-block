@@ -133,6 +133,7 @@ struct io_wait_queue {
 	unsigned cq_tail;
 	unsigned cq_min_tail;
 	unsigned nr_timeouts;
+	unsigned nr_timeouts_skipped;
 	int hit_timeout;
 	ktime_t min_timeout;
 	ktime_t timeout;
@@ -168,7 +169,19 @@ static inline bool io_should_wake(struct io_wait_queue *iowq)
 	 * regardless of event count.
 	 */
 	dist = READ_ONCE(rings->cq.tail) - (int) iowq->cq_tail;
-	return dist >= 0 || atomic_read(&ctx->cq_timeouts) != iowq->nr_timeouts;
+	if (dist >= 0)
+		return true;
+	if (atomic_read(&ctx->cq_timeouts) == iowq->nr_timeouts)
+		return false;
+
+	/*
+	 * A timeout is counted when it fires, but its CQE is posted by task
+	 * work that runs later. Returning before that has nothing to show for
+	 * it, and looks like the wait has timed out. Go by the CQE, unless the
+	 * timeout has completed without one.
+	 */
+	return READ_ONCE(rings->cq.tail) != iowq->cq_min_tail ||
+	       READ_ONCE(ctx->cq_timeouts_skipped) != iowq->nr_timeouts_skipped;
 }
 
 #define IORING_MAX_ENTRIES	32768
