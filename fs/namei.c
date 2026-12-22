@@ -142,9 +142,9 @@ void __init filename_init(void)
 	runtime_const_init(ptr, __names_cache);
 }
 
-static inline struct filename *alloc_filename(void)
+static inline struct filename *alloc_filename(gfp_t gfp)
 {
-	return kmem_cache_alloc(names_cache, GFP_KERNEL);
+	return kmem_cache_alloc(names_cache, gfp);
 }
 
 static inline void free_filename(struct filename *p)
@@ -158,10 +158,11 @@ static inline void initname(struct filename *name)
 	name->refcnt = 1;
 }
 
-static int getname_long(struct filename *name, const char __user *filename)
+static int getname_long(struct filename *name, const char __user *filename,
+			gfp_t gfp)
 {
 	int len;
-	char *p __free(kfree) = kmalloc(PATH_MAX, GFP_KERNEL);
+	char *p __free(kfree) = kmalloc(PATH_MAX, gfp);
 	if (unlikely(!p))
 		return -ENOMEM;
 
@@ -180,11 +181,13 @@ static int getname_long(struct filename *name, const char __user *filename)
 static struct filename *
 do_getname(const char __user *filename, int flags, bool incomplete)
 {
+	/* an incomplete name stays around for as long as its request waits */
+	gfp_t gfp = incomplete ? GFP_KERNEL_ACCOUNT : GFP_KERNEL;
 	struct filename *result;
 	char *kname;
 	int len;
 
-	result = alloc_filename();
+	result = alloc_filename(gfp);
 	if (unlikely(!result))
 		return ERR_PTR(-ENOMEM);
 
@@ -212,7 +215,7 @@ do_getname(const char __user *filename, int flags, bool incomplete)
 	 * userland.
 	 */
 	if (unlikely(len == EMBEDDED_NAME_MAX))
-		len = getname_long(result, filename);
+		len = getname_long(result, filename, gfp);
 	if (unlikely(len < 0)) {
 		free_filename(result);
 		return ERR_PTR(len);
@@ -256,6 +259,7 @@ struct filename *__getname_maybe_null(const char __user *pathname)
 
 static struct filename *do_getname_kernel(const char *filename, bool incomplete)
 {
+	gfp_t gfp = incomplete ? GFP_KERNEL_ACCOUNT : GFP_KERNEL;
 	struct filename *result;
 	int len = strlen(filename) + 1;
 	char *p;
@@ -263,7 +267,7 @@ static struct filename *do_getname_kernel(const char *filename, bool incomplete)
 	if (unlikely(len > PATH_MAX))
 		return ERR_PTR(-ENAMETOOLONG);
 
-	result = alloc_filename();
+	result = alloc_filename(gfp);
 	if (unlikely(!result))
 		return ERR_PTR(-ENOMEM);
 
@@ -271,7 +275,7 @@ static struct filename *do_getname_kernel(const char *filename, bool incomplete)
 		p = (char *)result->iname;
 		memcpy(p, filename, len);
 	} else {
-		p = kmemdup(filename, len, GFP_KERNEL);
+		p = kmemdup(filename, len, gfp);
 		if (unlikely(!p)) {
 			free_filename(result);
 			return ERR_PTR(-ENOMEM);
