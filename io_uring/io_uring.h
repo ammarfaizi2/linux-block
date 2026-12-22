@@ -226,6 +226,8 @@ void io_wq_free_work(struct io_wq_work *work);
 void io_wq_submit_work(struct io_wq_work *work);
 
 void io_free_req(struct io_kiocb *req);
+void __io_req_caches_free(struct io_ring_ctx *ctx);
+void io_ring_exit_kick(struct io_ring_ctx *ctx);
 void io_queue_next(struct io_kiocb *req);
 void io_task_refs_refill(struct io_uring_task *tctx);
 bool __io_alloc_req_refill(struct io_ring_ctx *ctx);

@@ -43,6 +43,7 @@ enum {
 	IO_CANCEL_SQPOLL	= 4,
 };
 
+__cold bool io_uring_try_cancel_iowq(struct io_ring_ctx *ctx, bool *busy);
 __cold bool io_uring_try_cancel_requests(struct io_ring_ctx *ctx,
 					 struct io_uring_task *tctx,
 					 unsigned int flags);
