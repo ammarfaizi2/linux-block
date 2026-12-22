@@ -70,6 +70,7 @@ void io_uring_unreg_ringfd(void);
 const char *io_uring_get_opcode(u8 opcode);
 bool io_is_uring_fops(struct file *file);
 int __io_uring_fork(struct task_struct *tsk);
+struct task_struct *io_uring_submitter(void);
 
 static inline void io_uring_files_cancel(void)
 {
@@ -102,6 +103,10 @@ static inline void io_uring_files_cancel(void)
 }
 static inline void io_uring_free(struct task_struct *tsk)
 {
+}
+static inline struct task_struct *io_uring_submitter(void)
+{
+	return current;
 }
 static inline const char *io_uring_get_opcode(u8 opcode)
 {

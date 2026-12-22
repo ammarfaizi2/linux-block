@@ -204,6 +204,19 @@ bool io_wq_worker_stopped(void)
 	return test_bit(IO_WQ_BIT_EXIT, &worker->wq->state);
 }
 
+/*
+ * The task that current issues a request for: the owner of the io-wq if this
+ * is one of its workers, else current. The owner outlives its workers.
+ */
+struct task_struct *io_uring_submitter(void)
+{
+	struct io_worker *worker = current->worker_private;
+
+	if (!io_wq_current_is_worker())
+		return current;
+	return worker->wq->task;
+}
+
 static void io_worker_cancel_cb(struct io_worker *worker)
 {
 	struct io_wq_acct *acct = io_wq_get_acct(worker);

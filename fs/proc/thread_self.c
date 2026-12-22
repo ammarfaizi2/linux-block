@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0
 #include <linux/cache.h>
+#include <linux/io_uring.h>
 #include <linux/sched.h>
 #include <linux/slab.h>
 #include <linux/pid_namespace.h>
@@ -13,8 +14,10 @@ static const char *proc_thread_self_get_link(struct dentry *dentry,
 					     struct delayed_call *done)
 {
 	struct pid_namespace *ns = proc_pid_ns(inode->i_sb);
-	pid_t tgid = task_tgid_nr_ns(current, ns);
-	pid_t pid = task_pid_nr_ns(current, ns);
+	/* an io-wq worker does the lookup for the thread it works for */
+	struct task_struct *tsk = io_uring_submitter();
+	pid_t tgid = task_tgid_nr_ns(tsk, ns);
+	pid_t pid = task_pid_nr_ns(tsk, ns);
 	char *name;
 
 	if (!pid)
