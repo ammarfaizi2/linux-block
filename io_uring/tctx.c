@@ -62,6 +62,7 @@ void io_uring_free_tctx(struct task_struct *tsk)
 		}
 		WARN_ON_ONCE(tctx->io_wq);
 		WARN_ON_ONCE(tctx->cached_refs);
+		WARN_ON_ONCE(tctx->cached_creds);
 
 		percpu_counter_destroy(&tctx->inflight);
 		kfree_rcu(tctx, rcu);
@@ -253,8 +254,11 @@ __cold void io_uring_del_tctx_node(unsigned long index)
 		tctx->last = NULL;
 	kfree(node);
 
-	if (xa_empty(&tctx->xa) && tctx->io_wq)
-		io_wq_set_exit_on_idle(tctx->io_wq, true);
+	if (xa_empty(&tctx->xa)) {
+		io_uring_drop_tctx_creds(tctx);
+		if (tctx->io_wq)
+			io_wq_set_exit_on_idle(tctx->io_wq, true);
+	}
 }
 
 __cold void io_uring_clean_tctx(struct io_uring_task *tctx)

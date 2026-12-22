@@ -319,6 +319,49 @@ err:
 	return NULL;
 }
 
+/*
+ * All threads of a process normally share one struct cred, and would fight for
+ * its reference count if each request took a reference and dropped it again.
+ * Hence a task takes many at once and hands them out, for as long as it submits
+ * with the same creds. Only the task itself touches this, like ->cached_refs.
+ *
+ * ->creds is only valid while there are references left. Without, it's just
+ * compared to a pointer that is backed by a reference of its own.
+ */
+void io_uring_drop_tctx_creds(struct io_uring_task *tctx)
+{
+	if (tctx->cached_creds) {
+		put_cred_many(tctx->creds, tctx->cached_creds);
+		tctx->cached_creds = 0;
+	}
+}
+
+static inline const struct cred *io_get_task_creds(struct io_uring_task *tctx)
+{
+	const struct cred *creds = current_cred();
+
+	if (unlikely(!tctx->cached_creds || tctx->creds != creds)) {
+		io_uring_drop_tctx_creds(tctx);
+		tctx->creds = get_cred_many(creds, IO_TCTX_REFS_CACHE_NR);
+		tctx->cached_creds = IO_TCTX_REFS_CACHE_NR;
+	}
+	tctx->cached_creds--;
+	return creds;
+}
+
+static inline void io_req_put_creds(struct io_kiocb *req)
+{
+	struct io_uring_task *tctx = req->tctx;
+
+	if (tctx->task != current || tctx->creds != req->creds) {
+		put_cred(req->creds);
+	} else if (++tctx->cached_creds == 2 * IO_TCTX_REFS_CACHE_NR) {
+		/* also bounds what personalities with the same creds add */
+		tctx->cached_creds -= IO_TCTX_REFS_CACHE_NR;
+		put_cred_many(tctx->creds, IO_TCTX_REFS_CACHE_NR);
+	}
+}
+
 static void io_clean_op(struct io_kiocb *req)
 {
 	if (unlikely(req->flags & REQ_F_BUFFER_SELECTED))
@@ -333,7 +376,7 @@ static void io_clean_op(struct io_kiocb *req)
 	if (req->flags & REQ_F_INFLIGHT)
 		atomic_dec(&req->tctx->inflight_tracked);
 	if (req->flags & REQ_F_CREDS)
-		put_cred(req->creds);
+		io_req_put_creds(req);
 	if (req->flags & REQ_F_ASYNC_DATA) {
 		kfree(req->async_data);
 		req->async_data = NULL;
@@ -703,6 +746,7 @@ __cold void io_uring_drop_tctx_refs(struct task_struct *task)
 	struct io_uring_task *tctx = task->io_uring;
 	unsigned int refs = tctx->cached_refs;
 
+	io_uring_drop_tctx_creds(tctx);
 	if (refs) {
 		tctx->cached_refs = 0;
 		percpu_counter_sub(&tctx->inflight, refs);
@@ -2172,7 +2216,7 @@ static inline int io_submit_sqe(struct io_ring_ctx *ctx, struct io_kiocb *req,
 	/* see io_req_creds(), a personality has been taken care of already */
 	if (unlikely(ctx->creds != current_cred()) &&
 	    !(req->flags & REQ_F_CREDS)) {
-		req->creds = get_current_cred();
+		req->creds = io_get_task_creds(req->tctx);
 		io_req_set_flags(req, REQ_F_CREDS);
 	}
 

@@ -209,6 +209,7 @@ void io_req_task_complete(struct io_tw_req tw_req, io_tw_token_t tw);
 void io_req_task_queue_fail(struct io_kiocb *req, int ret);
 void io_req_task_submit(struct io_tw_req tw_req, io_tw_token_t tw);
 __cold void io_uring_drop_tctx_refs(struct task_struct *task);
+void io_uring_drop_tctx_creds(struct io_uring_task *tctx);
 
 int io_ring_add_registered_file(struct io_uring_task *tctx, struct file *file,
 				     int start, int end);
