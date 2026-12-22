@@ -337,13 +337,6 @@ static bool io_acct_activate_free_worker(struct io_wq_acct *acct)
  */
 static bool io_wq_create_worker(struct io_wq *wq, struct io_wq_acct *acct)
 {
-	/*
-	 * Most likely an attempt to queue unbounded work on an io_wq that
-	 * wasn't setup with any unbounded workers.
-	 */
-	if (unlikely(!acct->max_workers))
-		pr_warn_once("io-wq is not configured for unbound workers");
-
 	raw_spin_lock(&acct->workers_lock);
 	if (acct->nr_workers >= acct->max_workers) {
 		raw_spin_unlock(&acct->workers_lock);
@@ -1417,8 +1410,13 @@ struct io_wq *io_wq_create(unsigned bounded, struct io_wq_data *data)
 		goto err;
 	cpumask_copy(wq->cpu_mask, cpu_possible_mask);
 	wq->acct[IO_WQ_ACCT_BOUND].max_workers = bounded;
+	/*
+	 * Work that no worker may be created for is never run nor canceled.
+	 * Allow one with a limit of 0 as well: if the limit applies to this
+	 * task, creating the worker fails, and that cancels the work.
+	 */
 	wq->acct[IO_WQ_ACCT_UNBOUND].max_workers =
-				task_rlimit(current, RLIMIT_NPROC);
+		clamp(task_rlimit(current, RLIMIT_NPROC), 1UL, UINT_MAX);
 	INIT_LIST_HEAD(&wq->wait.entry);
 	wq->wait.func = io_wq_hash_wake;
 	for (i = 0; i < IO_WQ_ACCT_NR; i++) {
