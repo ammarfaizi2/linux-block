@@ -641,28 +641,36 @@ static int io_waitid_mshot_pid(struct io_kiocb *req, struct pid *pid, int *res,
 }
 
 /*
- * Cheap check for nothing being left to wait for. Unlike __do_wait(), this
- * doesn't notice if only children that the wait options exclude are left.
+ * Is nothing left to wait for? __do_wait() knows, but looks at all children if
+ * none has anything to report. A running child that isn't a clone child is
+ * enough to go on, and usually the first one is.
  */
 static bool io_waitid_no_children(struct wait_opts *wo)
 {
-	struct task_struct *tsk = current;
-	bool ret = true;
+	/* WNOWAIT as this must not consume anything, the next run reports it */
+	struct wait_opts nowait = {
+		.wo_type	= wo->wo_type,
+		.wo_pid		= wo->wo_pid,
+		.wo_flags	= wo->wo_flags | WNOWAIT,
+	};
+	struct task_struct *p, *tsk = current;
+	bool found = false;
 
-	if (wo->wo_type < PIDTYPE_MAX)
-		return !wo->wo_pid || !pid_has_task(wo->wo_pid, wo->wo_type);
-
-	read_lock(&tasklist_lock);
-	do {
-		if (!list_empty(&tsk->children) || !list_empty(&tsk->ptraced)) {
-			ret = false;
-			break;
-		}
-		if (wo->wo_flags & __WNOTHREAD)
-			break;
-	} while_each_thread(current, tsk);
-	read_unlock(&tasklist_lock);
-	return ret;
+	if (wo->wo_type == PIDTYPE_MAX && !(wo->wo_flags & __WCLONE)) {
+		read_lock(&tasklist_lock);
+		do {
+			p = list_first_entry_or_null(&tsk->children,
+						     struct task_struct, sibling);
+			if (p && !p->exit_state && p->exit_signal == SIGCHLD) {
+				found = true;
+				break;
+			}
+			if (wo->wo_flags & __WNOTHREAD)
+				break;
+		} while_each_thread(current, tsk);
+		read_unlock(&tasklist_lock);
+	}
+	return !found && __do_wait(&nowait) == -ECHILD;
 }
 
 /* make room for a burst of the size that just overflowed ->woken */
