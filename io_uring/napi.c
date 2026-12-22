@@ -86,7 +86,9 @@ int __io_napi_add_id(struct io_ring_ctx *ctx, unsigned int napi_id,
 		}
 	}
 
-	e = kmalloc_obj(*e, GFP_NOWAIT);
+	/* static IDs come from the application, which can add any number */
+	e = kmalloc_obj(*e, mode == IO_URING_NAPI_TRACKING_STATIC ?
+			    GFP_KERNEL_ACCOUNT : GFP_NOWAIT);
 	if (!e)
 		return -ENOMEM;
 
