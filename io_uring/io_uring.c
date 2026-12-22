@@ -127,6 +127,7 @@ static __read_mostly DEFINE_STATIC_KEY_DEFERRED_FALSE(io_key_has_sqarray, HZ);
 
 struct kmem_cache *req_cachep;
 static struct workqueue_struct *iou_wq __ro_after_init;
+static struct workqueue_struct *iou_free_wq __ro_after_init;
 
 static int __read_mostly sysctl_io_uring_disabled;
 static int __read_mostly sysctl_io_uring_group = -1;
@@ -189,7 +190,9 @@ static __cold void io_ring_ctx_ref_free(struct percpu_ref *ref)
 {
 	struct io_ring_ctx *ctx = container_of(ref, struct io_ring_ctx, refs);
 
-	complete(&ctx->ref_comp);
+	/* the tasks that have used the ring get as long as the requests did */
+	WRITE_ONCE(ctx->exit_timeout, jiffies + IO_URING_EXIT_WAIT_MAX);
+	queue_delayed_work(iou_free_wq, &ctx->detach_work, 0);
 }
 
 static int io_alloc_hash_table(struct io_hash_table *table, unsigned bits)
@@ -271,7 +274,6 @@ static __cold struct io_ring_ctx *io_ring_ctx_alloc(struct io_uring_params *p)
 	ret |= io_rsrc_cache_init(ctx);
 	if (ret)
 		goto free_ref;
-	init_completion(&ctx->ref_comp);
 	xa_init_flags(&ctx->personalities, XA_FLAGS_ALLOC1 | XA_FLAGS_ACCOUNT);
 	mutex_init(&ctx->uring_lock);
 	init_waitqueue_head(&ctx->cq_wait);
@@ -2575,29 +2577,27 @@ static __poll_t io_uring_poll(struct file *file, poll_table *wait)
 	return mask;
 }
 
-struct io_tctx_exit {
-	struct callback_head		task_work;
-	struct completion		completion;
-	struct io_ring_ctx		*ctx;
-	bool				in_cancel;
-};
-
 static __cold void io_tctx_exit_cb(struct callback_head *cb)
 {
+	struct io_ring_ctx *ctx = container_of(cb, struct io_ring_ctx,
+					       exit_task_work);
 	struct io_uring_task *tctx = current->io_uring;
-	struct io_tctx_exit *work;
+	unsigned long delay = 0;
 
-	work = container_of(cb, struct io_tctx_exit, task_work);
 	/*
-	 * When @in_cancel, we're in cancellation and it's racy to remove the
-	 * node. It'll be removed by the end of cancellation, just ignore it.
+	 * When ->in_cancel, we're in cancellation and it's racy to remove the
+	 * node. It'll be removed by the end of cancellation, give it the time
+	 * for that: the task doesn't get back to it as long as it finds new
+	 * task_work each time it has run the old one, and we may be one of many
+	 * who send it.
 	 * tctx can be NULL if the queueing of this task_work raced with
 	 * work cancelation off the exec path.
 	 */
-	work->in_cancel = tctx && atomic_read(&tctx->in_cancel);
-	if (tctx && !work->in_cancel)
-		io_uring_del_tctx_node((unsigned long)work->ctx);
-	complete(&work->completion);
+	if (tctx && atomic_read(&tctx->in_cancel))
+		delay = HZ / 20;
+	else if (tctx)
+		io_uring_del_tctx_node((unsigned long)ctx);
+	queue_delayed_work(iou_free_wq, &ctx->detach_work, delay);
 }
 
 /*
@@ -2732,74 +2732,38 @@ static __cold void io_ring_ctx_wait_inflight(struct io_ring_ctx *ctx)
 	}
 }
 
-static __cold void io_ring_exit_work(struct work_struct *work)
+/*
+ * The last reference is gone, and all requests with it. Detach the ring from
+ * the tasks that have used it, and free it. A task does its part from
+ * task_work, which starts this work again. A stopped task gets to that only
+ * once it is continued, so don't wait here either, see io_ring_exit_work().
+ */
+static __cold void io_ring_detach_work(struct work_struct *work)
 {
-	struct io_ring_ctx *ctx = container_of(work, struct io_ring_ctx, exit_work);
-	unsigned long timeout = jiffies + IO_URING_EXIT_WAIT_MAX;
-	unsigned long interval = HZ / 20;
-	struct io_tctx_exit exit;
+	struct io_ring_ctx *ctx = container_of(to_delayed_work(work),
+					       struct io_ring_ctx, detach_work);
 	struct io_tctx_node *node;
 	int ret;
 
-	do {
-		io_ring_ctx_cancel(ctx);
-
-		if (time_after(jiffies, timeout)) {
-			WARN_ON_ONCE(io_ring_exit_stuck(ctx));
-			/* there is little hope left, don't run it too often */
-			interval = HZ * 60;
-		}
-		/*
-		 * This is really an uninterruptible wait, as it has to be
-		 * complete. But it's also run from a kworker, which doesn't
-		 * take signals, so it's fine to make it interruptible. This
-		 * avoids scenarios where we knowingly can wait much longer
-		 * on completions, for example if someone does a SIGSTOP on
-		 * a task that needs to finish task_work to make this loop
-		 * complete. That's a synthetic situation that should not
-		 * cause a stuck task backtrace, and hence a potential panic
-		 * on stuck tasks if that is enabled.
-		 */
-	} while (!wait_for_completion_interruptible_timeout(&ctx->ref_comp, interval));
-
-	/* the wait for the requests may have used it up */
-	timeout = jiffies + IO_URING_EXIT_WAIT_MAX;
-
-	init_completion(&exit.completion);
-	init_task_work(&exit.task_work, io_tctx_exit_cb);
-	exit.ctx = ctx;
+	cancel_delayed_work_sync(&ctx->exit_work);
 
 	mutex_lock(&ctx->uring_lock);
 	mutex_lock(&ctx->tctx_lock);
 	while (!list_empty(&ctx->tctx_list)) {
-		WARN_ON_ONCE(time_after(jiffies, timeout));
+		WARN_ON_ONCE(time_after(jiffies, ctx->exit_timeout));
 
 		node = list_first_entry(&ctx->tctx_list, struct io_tctx_node,
 					ctx_node);
 		/* don't spin on a single task if cancellation failed */
 		list_rotate_left(&ctx->tctx_list);
-		ret = task_work_add(node->task, &exit.task_work, TWA_SIGNAL);
+		init_task_work(&ctx->exit_task_work, io_tctx_exit_cb);
+		ret = task_work_add(node->task, &ctx->exit_task_work, TWA_SIGNAL);
 		if (WARN_ON_ONCE(ret))
 			continue;
 
 		mutex_unlock(&ctx->tctx_lock);
 		mutex_unlock(&ctx->uring_lock);
-		/*
-		 * See comment above for
-		 * wait_for_completion_interruptible_timeout() on why this
-		 * wait is marked as interruptible.
-		 */
-		wait_for_completion_interruptible(&exit.completion);
-		/*
-		 * The task removes the node when it is done with its
-		 * cancellation. Give it the time for that: it doesn't get back
-		 * to it as long as it finds new task_work each time it has run
-		 * the old one, and we may be one of many who send it.
-		 */
-		if (exit.in_cancel)
-			schedule_timeout_idle(HZ / 20);
-		mutex_lock(&ctx->uring_lock);
-		mutex_lock(&ctx->tctx_lock);
+		return;
 	}
 	mutex_unlock(&ctx->tctx_lock);
 	mutex_unlock(&ctx->uring_lock);
@@ -2813,13 +2777,42 @@ static __cold void io_ring_exit_work(struct work_struct *work)
 	 * which may still be unlocking ->tctx_lock.
 	 */
 	INIT_RCU_WORK(&ctx->free_rwork, io_ring_ctx_free_work);
-	queue_rcu_work(iou_wq, &ctx->free_rwork);
+	queue_rcu_work(iou_free_wq, &ctx->free_rwork);
+}
+
+/*
+ * Cancel what is left, again and again until the last request has dropped its
+ * reference to the ring. That starts io_ring_detach_work(). For some requests
+ * it is up to somebody else when that happens, and iou_wq runs a limited number
+ * of works at a time for all rings of the system. So don't wait in here.
+ *
+ * It can still take long, if a device doesn't complete polled I/O or if the
+ * file of a request is slow to close. Hence what frees a ring is in iou_free_wq:
+ * most rings have no request left when they are closed, and don't need us.
+ */
+static __cold void io_ring_exit_work(struct work_struct *work)
+{
+	struct io_ring_ctx *ctx = container_of(to_delayed_work(work),
+					       struct io_ring_ctx, exit_work);
+	unsigned long interval = HZ / 20;
+
+	io_ring_ctx_cancel(ctx);
+
+	if (time_after(jiffies, READ_ONCE(ctx->exit_timeout))) {
+		WARN_ON_ONCE(io_ring_exit_stuck(ctx));
+		/* there is little hope left, don't run it too often */
+		interval = HZ * 60;
+	}
+	queue_delayed_work(iou_wq, &ctx->exit_work, interval);
 }
 
 static __cold void io_ring_ctx_wait_and_kill(struct io_ring_ctx *ctx)
 {
 	unsigned long index;
 	struct cred *creds;
+
+	/* without this the ring could be gone before we are done with it */
+	percpu_ref_get(&ctx->refs);
 
 	mutex_lock(&ctx->uring_lock);
 	percpu_ref_kill(&ctx->refs);
@@ -2845,14 +2838,17 @@ static __cold void io_ring_ctx_wait_and_kill(struct io_ring_ctx *ctx)
 			io_uring_drop_tctx_refs(current);
 	}
 
-	INIT_WORK(&ctx->exit_work, io_ring_exit_work);
+	INIT_DELAYED_WORK(&ctx->exit_work, io_ring_exit_work);
+	INIT_DELAYED_WORK(&ctx->detach_work, io_ring_detach_work);
+	ctx->exit_timeout = jiffies + IO_URING_EXIT_WAIT_MAX;
 	/*
 	 * Use system_dfl_wq to avoid spawning tons of event kworkers
 	 * if we're exiting a ton of rings at the same time. It just adds
 	 * noise and overhead, there's no discernable change in runtime
 	 * over using system_percpu_wq.
 	 */
-	queue_work(iou_wq, &ctx->exit_work);
+	queue_delayed_work(iou_wq, &ctx->exit_work, 0);
+	percpu_ref_put(&ctx->refs);
 }
 
 static int io_uring_release(struct inode *inode, struct file *file)
@@ -3673,6 +3669,8 @@ static int __init io_uring_init(void)
 
 	iou_wq = alloc_workqueue("iou_exit", WQ_UNBOUND, 64);
 	BUG_ON(!iou_wq);
+	iou_free_wq = alloc_workqueue("iou_free", WQ_UNBOUND, 64);
+	BUG_ON(!iou_free_wq);
 
 #ifdef CONFIG_SYSCTL
 	register_sysctl_init("kernel", kernel_io_uring_disabled_table);
