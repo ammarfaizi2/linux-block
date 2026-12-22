@@ -2680,6 +2680,10 @@ int __audit_sockaddr(int len, void *a)
 {
 	struct audit_context *context = audit_context();
 
+	/* e.g. an io_uring request that isn't audited, on the SQPOLL thread */
+	if (context->context == AUDIT_CTX_UNUSED)
+		return 0;
+
 	if (!context->sockaddr) {
 		void *p = kmalloc_obj(struct sockaddr_storage);
 
