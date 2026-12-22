@@ -1659,6 +1659,7 @@ static int tls_record_content_type(struct msghdr *msg, struct tls_msg *tlm,
  */
 static void tls_rx_rec_done(struct tls_sw_context_rx *ctx)
 {
+	ctx->rx_rec_taken = 1;
 	tls_strp_msg_consume(&ctx->strp);
 	tls_strp_check_rcv(&ctx->strp, false);
 }
@@ -1816,6 +1817,17 @@ static int tls_rx_reader_lock(struct sock *sk, struct tls_sw_context_rx *ctx,
 
 static void tls_rx_reader_release(struct sock *sk, struct tls_sw_context_rx *ctx)
 {
+	/* Others may not know of a record that this reader took from the
+	 * strparser: it was not announced if the reader parsed it itself, and
+	 * tls_sk_poll(), which doesn't take the socket lock, can't see it until
+	 * it is on rx_list. Report what a peek or a short read leaves there.
+	 */
+	if (ctx->rx_rec_taken) {
+		ctx->rx_rec_taken = 0;
+		if (!skb_queue_empty(&ctx->rx_list))
+			ctx->saved_data_ready(sk);
+	}
+
 	/* Fire any deferred announce once per reader so that a record
 	 * parsed but not yet announced becomes visible to the next
 	 * reader. The call is idempotent through msg_announced.
