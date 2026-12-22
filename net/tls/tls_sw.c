@@ -826,6 +826,10 @@ static int tls_sw_sendmsg_locked(struct sock *sk, struct msghdr *msg,
 			ret = -sk->sk_err;
 			goto send_end;
 		}
+		if (sk->sk_shutdown & SEND_SHUTDOWN) {
+			ret = -EPIPE;
+			goto send_end;
+		}
 
 		if (ctx->open_rec)
 			rec = ctx->open_rec;
