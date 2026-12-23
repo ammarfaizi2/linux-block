@@ -10,6 +10,20 @@
 #include "internal.h"
 
 /*
+ * Sync what an unbuffered write has written, if the caller asked for that.  If
+ * it fails, the whole write fails, so don't move ->ki_pos either: the issuer
+ * may retry a failed write from there.
+ */
+static ssize_t netfs_unbuffered_write_sync(struct kiocb *iocb, size_t written)
+{
+	ssize_t ret = generic_write_sync(iocb, written);
+
+	if (ret < 0)
+		iocb->ki_pos -= written;
+	return ret;
+}
+
+/*
  * Perform the cleanup rituals after an unbuffered write is complete.
  */
 static void netfs_unbuffered_write_done(struct netfs_io_request *wreq)
@@ -45,11 +59,14 @@ static void netfs_unbuffered_write_done(struct netfs_io_request *wreq)
 
 	if (wreq->iocb) {
 		size_t written = umin(wreq->transferred, wreq->len);
+		ssize_t ret = wreq->error;
 
 		wreq->iocb->ki_pos += written;
+		if (written)
+			ret = netfs_unbuffered_write_sync(wreq->iocb, written);
 		if (wreq->iocb->ki_complete) {
 			trace_netfs_rreq(wreq, netfs_rreq_trace_ki_complete);
-			wreq->iocb->ki_complete(wreq->iocb, written ?: wreq->error);
+			wreq->iocb->ki_complete(wreq->iocb, ret);
 		}
 		wreq->iocb = VFS_PTR_POISON;
 	}
@@ -418,6 +435,9 @@ out:
 		netfs_end_io_direct_append(inode);
 	else
 		netfs_end_io_direct(inode);
+	/* An asynchronous write is synced when it's done. */
+	if (ret > 0)
+		ret = netfs_unbuffered_write_sync(iocb, ret);
 	return ret;
 }
 EXPORT_SYMBOL(netfs_unbuffered_write_iter);

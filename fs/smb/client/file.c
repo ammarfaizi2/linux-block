@@ -3703,10 +3703,8 @@ cifs_strict_writev(struct kiocb *iocb, struct iov_iter *from)
 	} else {
 		written = netfs_unbuffered_write_iter(iocb, from);
 	}
-	if (written > 0) {
+	if (written > 0)
 		cifs_update_i_blocks_after_write(iocb, written);
-		written = generic_write_sync(iocb, written);
-	}
 	if (written != -EIOCBQUEUED && CIFS_CACHE_READ(cinode)) {
 		/*
 		 * We have read level caching and we have just sent a write
