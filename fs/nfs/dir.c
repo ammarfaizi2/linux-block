@@ -2284,7 +2284,12 @@ nfs4_lookup_revalidate(struct inode *dir, const struct qstr *name,
 	if (!nfs_check_verifier(dir, dentry, flags & LOOKUP_RCU))
 		goto reval_dentry;
 
-	/* Let f_op->open() actually open (and revalidate) the file */
+	/*
+	 * Let f_op->open() actually open (and revalidate) the file. It asks
+	 * the server, which a cached lookup must not do.
+	 */
+	if (flags & LOOKUP_CACHED)
+		return -ECHILD;
 	return 1;
 reval_dentry:
 	if (flags & LOOKUP_RCU)
