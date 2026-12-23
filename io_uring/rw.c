@@ -600,6 +600,10 @@ static void io_complete_rw(struct kiocb *kiocb, long res)
 	if (kiocb->ki_flags & IOCB_WRITE)
 		io_req_end_write(req);
 
+	/* an asynchronous completion can come with a restart code, too */
+	if (unlikely(res < 0))
+		res = io_fixup_restart_res(res);
+
 	__io_complete_rw_common(req, res);
 	io_req_set_res(req, io_fixup_rw_res(req, res), 0);
 	req->io_task_work.func = io_req_rw_complete;
