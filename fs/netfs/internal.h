@@ -54,6 +54,7 @@ extern mempool_t netfs_request_pool;
 extern mempool_t netfs_subrequest_pool;
 extern mempool_t netfs_bvecq_pool[4];
 extern struct semaphore netfs_bvecq_pool_sem[4];
+extern struct workqueue_struct *netfs_dio_write_wq;
 
 #ifdef CONFIG_PROC_FS
 static inline void netfs_proc_add_rreq(struct netfs_io_request *rreq)

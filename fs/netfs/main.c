@@ -29,6 +29,7 @@ mempool_t netfs_request_pool;
 mempool_t netfs_subrequest_pool;
 mempool_t netfs_bvecq_pool[4]; /* unused (NO_POOL), REQ_POOL, SUBREQ_POOL, unused */
 struct semaphore netfs_bvecq_pool_sem[4];
+struct workqueue_struct *netfs_dio_write_wq;
 
 #ifdef CONFIG_PROC_FS
 LIST_HEAD(netfs_io_requests);
@@ -164,6 +165,12 @@ static int __init netfs_init(void)
 	if (mempool_init_slab_pool(&netfs_subrequest_pool, 100, netfs_subrequest_slab) < 0)
 		goto error_subreqpool;
 
+	netfs_dio_write_wq = alloc_workqueue("netfs_dio_write",
+					     WQ_UNBOUND | WQ_MEM_RECLAIM,
+					     WQ_MAX_ACTIVE);
+	if (!netfs_dio_write_wq)
+		goto error_wq;
+
 #ifdef CONFIG_PROC_FS
 	if (!proc_mkdir("fs/netfs", NULL))
 		goto error_proc;
@@ -188,6 +195,8 @@ error_procfile:
 	remove_proc_subtree("fs/netfs", NULL);
 error_proc:
 #endif
+	destroy_workqueue(netfs_dio_write_wq);
+error_wq:
 	mempool_exit(&netfs_subrequest_pool);
 error_subreqpool:
 	kmem_cache_destroy(netfs_subrequest_slab);
@@ -208,6 +217,7 @@ static void __exit netfs_exit(void)
 {
 	fscache_exit();
 	remove_proc_subtree("fs/netfs", NULL);
+	destroy_workqueue(netfs_dio_write_wq);
 	mempool_exit(&netfs_subrequest_pool);
 	kmem_cache_destroy(netfs_subrequest_slab);
 	mempool_exit(&netfs_request_pool);

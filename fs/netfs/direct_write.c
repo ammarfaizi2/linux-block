@@ -289,7 +289,11 @@ ssize_t netfs_unbuffered_write_iter_locked(struct kiocb *iocb, struct iov_iter *
 	if (async) {
 		INIT_WORK(&wreq->work, netfs_unbuffered_write_async);
 		wreq->iocb = iocb;
-		queue_work(system_dfl_wq, &wreq->work);
+		/*
+		 * The work sleeps until the server has answered. That may take
+		 * a reconnect, which may need the system workqueues.
+		 */
+		queue_work(netfs_dio_write_wq, &wreq->work);
 		ret = -EIOCBQUEUED;
 	} else {
 		ret = netfs_unbuffered_write(wreq);
