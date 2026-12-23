@@ -58,7 +58,7 @@ static void netfs_retry_write_stream(struct netfs_io_request *wreq,
 		struct iov_iter source;
 		uoff_t start, len;
 		size_t part;
-		bool boundary = false;
+		bool boundary = false, superfluous = false;
 
 		bvecq_put(pin);
 		pin = NULL;
@@ -108,8 +108,10 @@ static void netfs_retry_write_stream(struct netfs_io_request *wreq,
 		/* Work through the sublist. */
 		subreq = from;
 		list_for_each_entry_from(subreq, &stream->subrequests, rreq_link) {
-			if (!len)
+			if (!len) {
+				superfluous = true;
 				break;
+			}
 
 			subreq->start	= start;
 			subreq->len	= len;
@@ -141,7 +143,7 @@ static void netfs_retry_write_stream(struct netfs_io_request *wreq,
 		 * excess; if we used the same number, then we're done.
 		 */
 		if (!len) {
-			if (subreq == to)
+			if (!superfluous)
 				continue;
 			list_for_each_entry_safe_from(subreq, tmp,
 						      &stream->subrequests, rreq_link) {
