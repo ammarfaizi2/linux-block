@@ -1614,6 +1614,7 @@ int cifs_open(struct inode *inode, struct file *file)
 					      file->f_flags, &cfile);
 	} else {
 		cfile = __find_readable_file(CIFS_I(inode),
+					     FIND_FSUID_ONLY |
 					     FIND_NO_PENDING_DELETE |
 					     FIND_OPEN_FLAGS,
 					     file->f_flags);
