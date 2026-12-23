@@ -293,6 +293,14 @@ void io_req_normal_work_add(struct io_kiocb *req)
 	/* SQPOLL can retire the request on push, see io_ring_detach_work() */
 	guard(rcu)();
 
+	/*
+	 * The add that finds the queue empty notifies the task, and that has to
+	 * do for all adds until the task has run. Don't get preempted before it
+	 * is done. Nothing boosts us, so whatever is queued meanwhile, by tasks
+	 * of any priority, would wait until we get to run again.
+	 */
+	guard(preempt)();
+
 	/* tw run already pending, nothing else to do */
 	if (!mpscq_push(&tctx->task_list, &req->io_task_work.node))
 		return;
