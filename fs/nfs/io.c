@@ -191,6 +191,40 @@ nfs_start_io_direct_nowait(struct inode *inode)
 }
 
 /**
+ * nfs_start_io_direct_append - declare the file is being used for a direct append
+ * @inode: file inode
+ *
+ * Declare that a direct write to the end of the file is about to start, and
+ * ensure that we block all buffered I/O.
+ * On exit, the function ensures that the NFS_INO_ODIRECT flag is set,
+ * and holds an exclusive lock on inode->i_rwsem, so that no other write
+ * can start until nfs_end_io_direct_append() is called.
+ */
+int
+nfs_start_io_direct_append(struct inode *inode)
+{
+	int err;
+
+	err = down_write_killable(&inode->i_rwsem);
+	if (!err)
+		nfs_block_buffered(NFS_I(inode), inode);
+	return err;
+}
+
+/**
+ * nfs_end_io_direct_append - declare that the direct append is done
+ * @inode: file inode
+ *
+ * Declare that a direct write to the end of the file is done, and release the
+ * exclusive lock on inode->i_rwsem.
+ */
+void
+nfs_end_io_direct_append(struct inode *inode)
+{
+	up_write(&inode->i_rwsem);
+}
+
+/**
  * nfs_end_io_direct - declare that the direct i/o operation is done
  * @inode: file inode
  *

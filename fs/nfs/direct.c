@@ -972,7 +972,8 @@ static ssize_t nfs_direct_write_schedule_iovec(struct nfs_direct_req *dreq,
  * readers of this file.
  *
  * Note that O_APPEND is not supported for NFS direct writes, as there
- * is no atomic O_APPEND write facility in the NFS protocol.
+ * is no atomic O_APPEND write facility in the NFS protocol. RWF_APPEND
+ * is, but only the writes of this client don't overwrite each other.
  */
 ssize_t nfs_file_direct_write(struct kiocb *iocb, struct iov_iter *iter,
 			      bool swap)
@@ -984,10 +985,24 @@ ssize_t nfs_file_direct_write(struct kiocb *iocb, struct iov_iter *iter,
 	struct inode *inode = mapping->host;
 	struct nfs_direct_req *dreq;
 	struct nfs_lock_context *l_ctx;
+	bool append = !swap && (iocb->ki_flags & IOCB_APPEND);
 	loff_t pos, end;
 
 	dfprintk(FILE, "NFS: direct write(%pD2, %zd@%Ld)\n",
 		file, iov_iter_count(iter), (long long) iocb->ki_pos);
+
+	/*
+	 * The file size is where to write to, and that only changes when a
+	 * write is done. So let nobody else start before this one is.
+	 */
+	if (append) {
+		result = nfs_start_io_direct_append(inode);
+		if (result)
+			return result;
+		result = __nfs_revalidate_inode(NFS_SERVER(inode), inode);
+		if (result)
+			goto out;
+	}
 
 	if (swap)
 		/* bypass generic checks */
@@ -995,7 +1010,7 @@ ssize_t nfs_file_direct_write(struct kiocb *iocb, struct iov_iter *iter,
 	else
 		result = generic_write_checks(iocb, iter);
 	if (result <= 0)
-		return result;
+		goto out;
 	count = result;
 	nfs_add_stats(mapping->host, NFSIOS_DIRECTWRITTENBYTES, count);
 
@@ -1020,7 +1035,7 @@ ssize_t nfs_file_direct_write(struct kiocb *iocb, struct iov_iter *iter,
 		goto out_release;
 	}
 	dreq->l_ctx = l_ctx;
-	if (!is_sync_kiocb(iocb))
+	if (!is_sync_kiocb(iocb) && !append)
 		dreq->iocb = iocb;
 	pnfs_init_ds_commit_info_ops(&dreq->ds_cinfo, inode);
 
@@ -1028,7 +1043,7 @@ ssize_t nfs_file_direct_write(struct kiocb *iocb, struct iov_iter *iter,
 		requested = nfs_direct_write_schedule_iovec(dreq, iter, pos,
 							    FLUSH_STABLE);
 	} else {
-		result = nfs_start_io_direct(inode);
+		result = append ? 0 : nfs_start_io_direct(inode);
 		if (result) {
 			/* release the reference that would usually be
 			 * consumed by nfs_direct_write_schedule_iovec()
@@ -1045,7 +1060,8 @@ ssize_t nfs_file_direct_write(struct kiocb *iocb, struct iov_iter *iter,
 						      pos >> PAGE_SHIFT, end);
 		}
 
-		nfs_end_io_direct(inode);
+		if (!append)
+			nfs_end_io_direct(inode);
 	}
 
 	if (requested > 0) {
@@ -1064,6 +1080,8 @@ ssize_t nfs_file_direct_write(struct kiocb *iocb, struct iov_iter *iter,
 out_release:
 	nfs_direct_req_release(dreq);
 out:
+	if (append)
+		nfs_end_io_direct_append(inode);
 	return result;
 }
 
