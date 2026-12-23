@@ -1058,8 +1058,26 @@ bool io_req_post_cqe32(struct io_kiocb *req, struct io_uring_cqe cqe[2])
 	return posted;
 }
 
-/* drop the request file before the CQE is posted, not deferred after it */
-static void io_req_put_file(struct io_kiocb *req, bool sync)
+static inline bool io_file_put_deferred(struct file *file)
+{
+	/* releasing a ring may wait on other rings */
+	if (io_is_uring_fops(file))
+		return true;
+	/*
+	 * Releasing a socket may wait for the peer, with SO_LINGER for as long
+	 * as the user likes. Leave that to task_work, uring_lock isn't held
+	 * there. A kthread has none, and what it defers all goes through one
+	 * work, where a single socket would hold up everybody else's files.
+	 */
+	return S_ISSOCK(file_inode(file)->i_mode) &&
+	       !(current->flags & PF_KTHREAD);
+}
+
+/*
+ * Drop the request file before the CQE is posted, not deferred after it. Each
+ * request gets here: keep this inline and free of calls until the final put.
+ */
+static inline void io_req_put_file(struct io_kiocb *req, bool sync)
 {
 	struct file *file = req->file;
 
@@ -1067,8 +1085,7 @@ static void io_req_put_file(struct io_kiocb *req, bool sync)
 		return;
 
 	WRITE_ONCE(req->file, NULL);
-	/* releasing a ring may wait on other rings, keep that deferred */
-	if (sync && !io_is_uring_fops(file))
+	if (sync && !io_file_put_deferred(file))
 		__fput_sync(file);
 	else
 		fput(file);
