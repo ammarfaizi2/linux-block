@@ -432,7 +432,9 @@ static void netfs_rreq_assess_dio(struct netfs_io_request *rreq)
 	}
 
 	if (rreq->iocb) {
-		rreq->iocb->ki_pos += rreq->transferred;
+		/* The issuer may retry a failed read from ->ki_pos. */
+		if (!rreq->error)
+			rreq->iocb->ki_pos += rreq->transferred;
 		if (rreq->iocb->ki_complete) {
 			trace_netfs_rreq(rreq, netfs_rreq_trace_ki_complete);
 			rreq->iocb->ki_complete(
