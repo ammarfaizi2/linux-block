@@ -150,6 +150,14 @@ static void io_timeout_complete(struct io_tw_req tw_req, io_tw_token_t tw)
 		bool more = !io_timeout_finish(timeout, data) && !tw.cancel &&
 			    io_req_post_cqe(req, -ETIME, IORING_CQE_F_MORE);
 
+		/*
+		 * What woke us up is io_timeout_fn(), and we may have preempted
+		 * it. As long as it has not returned, a cancel fails, even for
+		 * a timer that has been armed again. Wait for it.
+		 */
+		if (more)
+			hrtimer_cancel(&data->timer);
+
 		raw_spin_lock_irq(&ctx->timeout_lock);
 		timeout->fired = false;
 		if (more && !timeout->stop) {
@@ -219,6 +227,8 @@ static bool io_kill_timeout(struct io_kiocb *req, struct list_head *list)
 		list_move_tail(&timeout->list, list);
 		return true;
 	}
+	/* expiring right now, a multishot timeout goes on if it isn't told */
+	timeout->stop = true;
 	return false;
 }
 
@@ -442,8 +452,14 @@ static struct io_kiocb *io_timeout_extract(struct io_ring_ctx *ctx,
 		return ERR_PTR(-EINPROGRESS);
 	}
 	io = req->async_data;
-	if (hrtimer_try_to_cancel(&io->timer) == -1)
-		return ERR_PTR(-EALREADY);
+	if (hrtimer_try_to_cancel(&io->timer) == -1) {
+		if (!(io->flags & IORING_TIMEOUT_MULTISHOT))
+			return ERR_PTR(-EALREADY);
+		/* the same, but io_timeout_fn() has yet to set ->fired */
+		if (stop)
+			timeout->stop = true;
+		return ERR_PTR(-EINPROGRESS);
+	}
 	list_del_init(&timeout->list);
 	return req;
 }
