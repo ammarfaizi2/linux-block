@@ -822,9 +822,9 @@ static void nfs_local_call_read(struct work_struct *work)
  * dedicated workqueues for filesystem read and write").  In that case defer
  * to nfslocaliod_workqueue.
  *
- * Otherwise (ordinary application/task context, e.g. O_DIRECT or fsync-driven
- * submission) issue the IO inline: this preserves the NFS client's inherent
- * application-context parallelism and avoids the per-IO workqueue hop.
+ * Otherwise (ordinary application/task context, e.g. O_DIRECT) issue the IO
+ * inline: this preserves the NFS client's inherent application-context
+ * parallelism and avoids the per-IO workqueue hop.
  */
 static inline bool nfs_local_defer_io(void)
 {
@@ -1077,8 +1077,16 @@ static void nfs_local_do_write(struct nfs_local_kiocb *iocb,
 
 	nfs_set_local_verifier(hdr->inode, hdr->res.verf, committed);
 
+	/*
+	 * Writeback may be started by any task, a stat() of the file is enough,
+	 * and what it writes back is often the data of others. The file system
+	 * applies the file size limit of the task that calls ->write_iter(),
+	 * and stops when it has been killed. The write would fail, and the
+	 * dirty data be dropped. So use a worker for everything that isn't
+	 * O_DIRECT.
+	 */
 	INIT_WORK(&iocb->work, nfs_local_call_write);
-	if (nfs_local_defer_io())
+	if (!test_bit(NFS_IOHDR_ODIRECT, &hdr->flags) || nfs_local_defer_io())
 		queue_work(nfslocaliod_workqueue, &iocb->work);
 	else
 		nfs_local_call_write(&iocb->work);
