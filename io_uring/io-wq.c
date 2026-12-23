@@ -1492,14 +1492,19 @@ static bool io_wq_worker_show(struct io_worker *worker, void *data)
 	return false;
 }
 
+void io_wq_show_workers(struct io_wq *wq)
+{
+	rcu_read_lock();
+	io_wq_for_each_worker(wq, io_wq_worker_show, NULL);
+	rcu_read_unlock();
+}
+
 /* The exit path is always the same, show what the workers are stuck on */
 static void io_wq_show_stuck_workers(struct io_wq *wq)
 {
 	pr_warn("io-wq: %s/%d stuck waiting for workers to exit\n",
 		current->comm, task_pid_nr(current));
-	rcu_read_lock();
-	io_wq_for_each_worker(wq, io_wq_worker_show, NULL);
-	rcu_read_unlock();
+	io_wq_show_workers(wq);
 }
 
 /*

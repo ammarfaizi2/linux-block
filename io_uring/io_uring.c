@@ -46,6 +46,7 @@
 #include <linux/bits.h>
 
 #include <linux/sched/signal.h>
+#include <linux/sched/debug.h>
 #include <linux/fs.h>
 #include <linux/mm.h>
 #include <linux/percpu.h>
@@ -2742,6 +2743,31 @@ static __cold bool io_ring_exit_stuck(struct io_ring_ctx *ctx)
 }
 
 /*
+ * It is up to user space how long a closed ring stays. The server of a FUSE file
+ * system doesn't have to answer, and a stopped task doesn't run its task_work.
+ * Show who we may be waiting for, it can be a bug in the kernel as well.
+ */
+static __cold void io_ring_exit_show(struct io_ring_ctx *ctx)
+	__must_hold(&ctx->uring_lock) __must_hold(&ctx->tctx_lock)
+{
+	struct io_tctx_node *node;
+	int nr = 0;
+
+	pr_warn("io_uring: a closed ring can't be freed, requests left: %u (notifications: %u)\n",
+		ctx->nr_req_allocated, ctx->nr_notifs);
+	list_for_each_entry(node, &ctx->tctx_list, ctx_node) {
+		struct io_uring_task *tctx = node->task->io_uring;
+
+		/* the console may be slow, and any number of tasks can be here */
+		if (++nr > 8)
+			break;
+		sched_show_task(node->task);
+		if (tctx && tctx->io_wq)
+			io_wq_show_workers(tctx->io_wq);
+	}
+}
+
+/*
  * Run task_work completions for current. Only do so if the io_uring callback
  * itself can get pruned first, otherwise we risk recursing.
  */
@@ -2829,7 +2855,8 @@ static __cold void io_ring_detach_work(struct work_struct *work)
 	mutex_lock(&ctx->uring_lock);
 	mutex_lock(&ctx->tctx_lock);
 	while (!list_empty(&ctx->tctx_list)) {
-		WARN_ON_ONCE(time_after(jiffies, ctx->exit_timeout));
+		if (time_after(jiffies, ctx->exit_timeout))
+			DO_ONCE_LITE(io_ring_exit_show, ctx);
 
 		node = list_first_entry(&ctx->tctx_list, struct io_tctx_node,
 					ctx_node);
@@ -2897,7 +2924,11 @@ static __cold void io_ring_exit_work(struct work_struct *work)
 	 */
 	interval = clamp(jiffies - ctx->exit_busy, HZ / 20, HZ * 10);
 	if (time_after(jiffies, READ_ONCE(ctx->exit_timeout))) {
-		WARN_ON_ONCE(io_ring_exit_stuck(ctx));
+		if (io_ring_exit_stuck(ctx)) {
+			guard(mutex)(&ctx->uring_lock);
+			guard(mutex)(&ctx->tctx_lock);
+			DO_ONCE_LITE(io_ring_exit_show, ctx);
+		}
 		/* there is little hope left, don't run it too often */
 		interval = HZ * 60;
 	}
