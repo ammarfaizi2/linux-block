@@ -45,6 +45,7 @@
 #include <linux/file.h>
 #include <linux/pagemap.h>
 #include <linux/kref.h>
+#include <linux/llist.h>
 #include <linux/slab.h>
 #include <linux/task_io_accounting_ops.h>
 #include <linux/module.h>
@@ -218,6 +219,7 @@ static inline struct nfs_direct_req *nfs_direct_req_alloc(void)
 	kref_get(&dreq->kref);
 	init_completion(&dreq->completion);
 	INIT_LIST_HEAD(&dreq->mds_cinfo.list);
+	INIT_LIST_HEAD(&dreq->dirty_reqs);
 	pnfs_init_ds_commit_info(&dreq->ds_cinfo);
 	INIT_WORK(&dreq->work, nfs_direct_write_schedule_work);
 	spin_lock_init(&dreq->lock);
@@ -297,10 +299,71 @@ static void nfs_direct_complete(struct nfs_direct_req *dreq)
 	nfs_direct_req_release(dreq);
 }
 
+/*
+ * Mark the folios dirty that somebody else had locked when the data came, as far
+ * as they are unlocked now. Return false if that isn't all of them yet.
+ */
+static bool nfs_direct_dirty_folios(struct nfs_direct_req *dreq)
+{
+	struct nfs_page *req, *next;
+
+	list_for_each_entry_safe(req, next, &dreq->dirty_reqs, wb_list) {
+		struct folio *folio = page_folio(req->wb_page);
+
+		if (!folio_trylock(folio))
+			continue;
+		folio_mark_dirty(folio);
+		folio_unlock(folio);
+		nfs_list_remove_request(req);
+		nfs_release_request(req);
+	}
+	return list_empty(&dreq->dirty_reqs);
+}
+
+/*
+ * Reads that are done, but still have folios to mark dirty. A work item can't
+ * wait for the lock: its owner may be waiting for writeback, which is completed
+ * by nfsiod, or for another direct read, for example if the folio belongs to a
+ * file system on top of this one. So try again later, and let no read hold up
+ * the others.
+ */
+static LLIST_HEAD(nfs_direct_dirty_list);
+
+static void nfs_direct_dirty_worker(struct work_struct *work)
+{
+	struct llist_node *list = llist_del_all(&nfs_direct_dirty_list);
+	struct nfs_direct_req *dreq, *next;
+	bool again = false;
+
+	llist_for_each_entry_safe(dreq, next, list, dirty_node) {
+		if (nfs_direct_dirty_folios(dreq)) {
+			nfs_direct_complete(dreq);
+		} else {
+			llist_add(&dreq->dirty_node, &nfs_direct_dirty_list);
+			again = true;
+		}
+		cond_resched();
+	}
+	if (again)
+		queue_delayed_work(system_dfl_wq, to_delayed_work(work), 1);
+}
+
+static DECLARE_DELAYED_WORK(nfs_direct_dirty_work, nfs_direct_dirty_worker);
+
+/* Called with the last I/O done, so nothing is added to ->dirty_reqs any more */
+static void nfs_direct_read_complete(struct nfs_direct_req *dreq)
+{
+	if (list_empty(&dreq->dirty_reqs))
+		nfs_direct_complete(dreq);
+	else if (llist_add(&dreq->dirty_node, &nfs_direct_dirty_list))
+		queue_delayed_work(system_dfl_wq, &nfs_direct_dirty_work, 1);
+}
+
 static void nfs_direct_read_completion(struct nfs_pgio_header *hdr)
 {
 	unsigned long bytes = 0;
 	struct nfs_direct_req *dreq = hdr->dreq;
+	struct folio *dirtied = NULL;
 
 	spin_lock(&dreq->lock);
 	if (test_bit(NFS_IOHDR_REDO, &hdr->flags)) {
@@ -315,18 +378,30 @@ static void nfs_direct_read_completion(struct nfs_pgio_header *hdr)
 
 	while (!list_empty(&hdr->pages)) {
 		struct nfs_page *req = nfs_list_entry(hdr->pages.next);
-		struct page *page = req->wb_page;
+		struct folio *folio = page_folio(req->wb_page);
+		bool dirty = bytes < hdr->good_bytes &&
+			     dreq->flags == NFS_ODIRECT_SHOULD_DIRTY;
 
-		if (bytes < hdr->good_bytes &&
-		    (dreq->flags == NFS_ODIRECT_SHOULD_DIRTY))
-			set_page_dirty(page);
 		bytes += req->wb_bytes;
 		nfs_list_remove_request(req);
+
+		/* all data is there, so once is enough for a large folio */
+		if (dirty && folio != dirtied) {
+			if (!folio_trylock(folio)) {
+				spin_lock(&dreq->lock);
+				list_add_tail(&req->wb_list, &dreq->dirty_reqs);
+				spin_unlock(&dreq->lock);
+				continue;
+			}
+			folio_mark_dirty(folio);
+			folio_unlock(folio);
+			dirtied = folio;
+		}
 		nfs_release_request(req);
 	}
 out_put:
 	if (put_dreq(dreq))
-		nfs_direct_complete(dreq);
+		nfs_direct_read_complete(dreq);
 	hdr->release(hdr);
 }
 
@@ -407,7 +482,7 @@ static ssize_t nfs_direct_read_schedule_iovec(struct nfs_direct_req *dreq,
 	}
 
 	if (put_dreq(dreq))
-		nfs_direct_complete(dreq);
+		nfs_direct_read_complete(dreq);
 	return requested_bytes;
 }
 
@@ -1107,5 +1182,6 @@ int __init nfs_init_directcache(void)
  */
 void nfs_destroy_directcache(void)
 {
+	cancel_delayed_work_sync(&nfs_direct_dirty_work);
 	kmem_cache_destroy(nfs_direct_cachep);
 }

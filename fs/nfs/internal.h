@@ -1041,6 +1041,11 @@ struct nfs_direct_req {
 	struct nfs_mds_commit_info mds_cinfo;	/* Storage for cinfo */
 	struct pnfs_ds_commit_info ds_cinfo;	/* Storage for cinfo */
 	struct work_struct	work;
+
+	/* pages of a read that could not be marked dirty yet */
+	struct list_head	dirty_reqs;
+	struct llist_node	dirty_node;
+
 	int			flags;
 	/* for write */
 #define NFS_ODIRECT_DO_COMMIT		(1)	/* an unstable reply was received */
