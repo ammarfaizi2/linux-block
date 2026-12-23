@@ -1327,7 +1327,7 @@ smb2_set_path_size(const unsigned int xid, struct cifs_tcon *tcon,
 
 	in_iov.iov_base = &eof;
 	in_iov.iov_len = sizeof(eof);
-	cifs_get_writable_path(tcon, full_path, inode, FIND_ANY, &cfile);
+	cifs_get_writable_path(tcon, full_path, inode, FIND_FSUID_ONLY, &cfile);
 
 	oparms = CIFS_OPARMS(cifs_sb, tcon, full_path, FILE_WRITE_DATA,
 			     FILE_OPEN, 0, ACL_NO_MODE);
@@ -1338,7 +1338,7 @@ smb2_set_path_size(const unsigned int xid, struct cifs_tcon *tcon,
 	if (rc == -EINVAL) {
 		cifs_dbg(FYI, "invalid lease key, resending request without lease");
 		cifs_get_writable_path(tcon, full_path,
-				       inode, FIND_ANY, &cfile);
+				       inode, FIND_FSUID_ONLY, &cfile);
 		rc = smb2_compound_op(xid, tcon, cifs_sb,
 				      full_path, &oparms, &in_iov,
 				      &(int){SMB2_OP_SET_EOF}, 1,
@@ -1369,7 +1369,7 @@ smb2_set_file_info(struct inode *inode, const char *full_path,
 		if (buf->Attributes == 0)
 			goto out; /* would be a no op, no sense sending this */
 		cifs_get_writable_path(tcon, full_path,
-				       inode, FIND_ANY, &cfile);
+				       inode, FIND_FSUID_ONLY, &cfile);
 	}
 
 	oparms = CIFS_OPARMS(cifs_sb, tcon, full_path, FILE_WRITE_ATTRIBUTES,
