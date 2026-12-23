@@ -746,9 +746,10 @@ ssize_t nfs_file_write(struct kiocb *iocb, struct iov_iter *from)
 	trace_nfs_file_write(iocb, from);
 
 	/*
-	 * FMODE_NOWAIT is not set for writable files
+	 * NOWAIT is not supported for writes. FMODE_NOWAIT is not set for
+	 * writable files, but io_uring also tries it if a file is O_NONBLOCK.
 	 */
-	if (WARN_ON_ONCE(iocb->ki_flags & IOCB_NOWAIT))
+	if (iocb->ki_flags & IOCB_NOWAIT)
 		return -EAGAIN;
 
 	result = nfs_key_timeout_notify(file, inode);
