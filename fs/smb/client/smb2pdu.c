@@ -4922,8 +4922,10 @@ do_retry:
 
 	/* see if we need to retry */
 	if (is_replayable_error(rdata->result) &&
-	    (cut_short || cifs_io_should_replay(rdata)))
+	    (cut_short || cifs_io_should_replay(rdata))) {
 		rdata->replay = true;
+		__set_bit(NETFS_SREQ_NEED_RETRY, &rdata->subreq.flags);
+	}
 
 	trace_smb3_rw_credits(rreq_debug_id, subreq_debug_index, rdata->credits.value,
 			      server->credits, server->in_flight,
