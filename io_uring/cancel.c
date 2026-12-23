@@ -21,6 +21,7 @@
 #include "msg_ring.h"
 #include "cancel.h"
 #include "wait.h"
+#include "rw.h"
 
 struct io_cancel {
 	struct file			*file;
@@ -611,10 +612,15 @@ __cold bool io_uring_try_cancel_requests(struct io_ring_ctx *ctx,
 	/* SQPOLL thread does its own polling */
 	if ((!(ctx->flags & IORING_SETUP_SQPOLL) && cancel_all) ||
 	    (flags & IO_CANCEL_SQPOLL)) {
+		unsigned long start = jiffies;
+
 		while (!list_empty(&ctx->iopoll_list)) {
 			io_iopoll_try_reap_events(ctx);
 			ret = true;
-			cond_resched();
+			if (io_iopoll_must_sleep(start))
+				io_iopoll_sleep();
+			else
+				cond_resched();
 		}
 	}
 

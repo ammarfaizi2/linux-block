@@ -1499,7 +1499,8 @@ __cold bool io_uring_reap_tctx(struct io_uring_task *tctx)
 
 static int io_iopoll_check(struct io_ring_ctx *ctx, unsigned int min_events)
 {
-	unsigned long check_cq;
+	unsigned long check_cq, progress = jiffies;
+	bool must_sleep = false;
 
 	min_events = min(min_events, ctx->cq_entries);
 
@@ -1549,10 +1550,22 @@ static int io_iopoll_check(struct io_ring_ctx *ctx, unsigned int min_events)
 				mutex_lock(&ctx->uring_lock);
 			}
 			/* some requests don't go through iopoll_list */
-			if (list_empty(&ctx->iopoll_list))
+			if (list_empty(&ctx->iopoll_list)) {
+				/*
+				 * The application is going to be back at once.
+				 * A real-time task has to let io-wq run for the
+				 * request to get here.
+				 */
+				if (rt_or_dl_task(current) &&
+				    io_cqring_events(ctx) < min_events) {
+					mutex_unlock(&ctx->uring_lock);
+					io_iopoll_sleep();
+					mutex_lock(&ctx->uring_lock);
+				}
 				break;
+			}
 		}
-		ret = io_do_iopoll(ctx, !min_events);
+		ret = io_do_iopoll(ctx, !min_events || must_sleep);
 		if (unlikely(ret < 0))
 			return ret;
 
@@ -1560,6 +1573,14 @@ static int io_iopoll_check(struct io_ring_ctx *ctx, unsigned int min_events)
 			return -EINTR;
 		if (need_resched())
 			break;
+		if (ret)
+			progress = jiffies;
+		must_sleep = io_iopoll_must_sleep(progress);
+		if (must_sleep) {
+			mutex_unlock(&ctx->uring_lock);
+			io_iopoll_sleep();
+			mutex_lock(&ctx->uring_lock);
+		}
 	} while (io_cqring_events(ctx) < min_events);
 
 	return 0;

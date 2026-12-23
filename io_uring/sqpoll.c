@@ -22,6 +22,7 @@
 #include "napi.h"
 #include "cancel.h"
 #include "sqpoll.h"
+#include "rw.h"
 
 #define IORING_SQPOLL_CAP_ENTRIES_VALUE 8
 #define IORING_TW_CAP_ENTRIES_VALUE	32
@@ -221,7 +222,8 @@ static void io_sq_start_worktime(struct io_sq_time *ist)
 }
 
 static int __io_sq_thread(struct io_ring_ctx *ctx, struct io_sq_data *sqd,
-			  bool cap_entries, struct io_sq_time *ist)
+			  bool cap_entries, struct io_sq_time *ist,
+			  unsigned long *progress)
 {
 	unsigned int to_submit;
 	int ret = 0;
@@ -240,8 +242,8 @@ static int __io_sq_thread(struct io_ring_ctx *ctx, struct io_sq_data *sqd,
 			creds = override_creds(ctx->creds);
 
 		mutex_lock(&ctx->uring_lock);
-		if (!list_empty(&ctx->iopoll_list))
-			io_do_iopoll(ctx, true);
+		if (!list_empty(&ctx->iopoll_list) && io_do_iopoll(ctx, true) > 0)
+			*progress = jiffies;
 
 		/*
 		 * Don't submit if refs are dying, good for io_uring_register(),
@@ -330,7 +332,7 @@ static int io_sq_thread(void *data)
 {
 	struct io_sq_data *sqd = data;
 	struct io_ring_ctx *ctx;
-	unsigned long timeout = 0;
+	unsigned long timeout = 0, progress = jiffies;
 	char buf[TASK_COMM_LEN] = {};
 	DEFINE_WAIT(wait);
 
@@ -366,7 +368,7 @@ static int io_sq_thread(void *data)
 
 	mutex_lock(&sqd->lock);
 	while (1) {
-		bool cap_entries, sqt_spin = false;
+		bool cap_entries, sqt_spin = false, polling = false;
 		struct io_sq_time ist = { };
 
 		/*
@@ -398,9 +400,12 @@ static int io_sq_thread(void *data)
 			int ret;
 
 			kcov_remote_start_common(ctx->kcov_handle);
-			ret = __io_sq_thread(ctx, sqd, cap_entries, &ist);
+			ret = __io_sq_thread(ctx, sqd, cap_entries, &ist,
+					     &progress);
 
-			if (!sqt_spin && (ret > 0 || !list_empty(&ctx->iopoll_list)))
+			if (!list_empty(&ctx->iopoll_list))
+				polling = true;
+			if (ret > 0 || polling)
 				sqt_spin = true;
 			kcov_remote_stop();
 		}
@@ -417,12 +422,19 @@ static int io_sq_thread(void *data)
 
 		io_sq_update_worktime(sqd, &ist);
 
+		if (!polling)
+			progress = jiffies;
 		if (sqt_spin || !time_after(jiffies, timeout)) {
+			bool must_sleep = io_iopoll_must_sleep(progress);
+
 			if (sqt_spin)
 				timeout = jiffies + sqd->sq_thread_idle;
-			if (unlikely(need_resched())) {
+			if (unlikely(must_sleep || need_resched())) {
 				mutex_unlock(&sqd->lock);
-				cond_resched();
+				if (must_sleep)
+					io_iopoll_sleep();
+				else
+					cond_resched();
 				mutex_lock(&sqd->lock);
 				sqd->sq_cpu = raw_smp_processor_id();
 			}
