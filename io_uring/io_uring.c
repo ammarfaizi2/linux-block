@@ -1076,10 +1076,18 @@ bool io_req_post_cqe32(struct io_kiocb *req, struct io_uring_cqe cqe[2])
 	return posted;
 }
 
-static inline bool io_file_put_deferred(struct file *file)
+static inline bool io_file_put_deferred(struct io_ring_ctx *ctx,
+					struct file *file)
 {
 	/* releasing a ring may wait on other rings */
 	if (io_is_uring_fops(file))
+		return true;
+	/*
+	 * With a BPF event loop, this may be called from the program, and a
+	 * release that waits for running programs to finish would wait for
+	 * itself. The loop runs task_work after the program has returned.
+	 */
+	if (io_has_loop_ops(ctx))
 		return true;
 	/*
 	 * Releasing a socket may wait for the peer, with SO_LINGER for as long
@@ -1103,7 +1111,7 @@ static inline void io_req_put_file(struct io_kiocb *req, bool sync)
 		return;
 
 	WRITE_ONCE(req->file, NULL);
-	if (sync && !io_file_put_deferred(file))
+	if (sync && !io_file_put_deferred(req->ctx, file))
 		__fput_sync(file);
 	else
 		fput(file);
