@@ -73,15 +73,28 @@ static inline int connection_based(struct sock *sk)
 	return sk->sk_type == SOCK_SEQPACKET || sk->sk_type == SOCK_STREAM;
 }
 
+struct receiver_wait {
+	struct wait_queue_entry	wait;
+	struct sock		*sk;
+};
+
 static int receiver_wake_function(wait_queue_entry_t *wait, unsigned int mode, int sync,
 				  void *key)
 {
+	struct receiver_wait *rw = container_of(wait, struct receiver_wait, wait);
+	__poll_t events = key_to_poll(key);
+
+	if (!key || events & EPOLLIN)
+		return autoremove_wake_function(wait, mode, sync, key);
 	/*
-	 * Avoid a wakeup if event not interesting for us
+	 * EPOLLERR is reported for a socket error, which ends our wait, and for
+	 * an entry in the error queue, which we don't look at. Never claim it,
+	 * someone behind us may be waiting for the error queue.
 	 */
-	if (key && !(key_to_poll(key) & (EPOLLIN | EPOLLERR)))
-		return 0;
-	return autoremove_wake_function(wait, mode, sync, key);
+	if (events & EPOLLERR && READ_ONCE(rw->sk->sk_err))
+		autoremove_wake_function(wait, mode, sync, key);
+	/* Avoid a wakeup if event not interesting for us */
+	return 0;
 }
 /*
  * Wait for the last received packet to be different from skb
@@ -90,10 +103,11 @@ int __skb_wait_for_more_packets(struct sock *sk, struct sk_buff_head *queue,
 				int *err, long *timeo_p,
 				const struct sk_buff *skb)
 {
+	struct receiver_wait rw = { .sk = sk };
 	int error;
-	DEFINE_WAIT_FUNC(wait, receiver_wake_function);
 
-	prepare_to_wait_exclusive(sk_sleep(sk), &wait, TASK_INTERRUPTIBLE);
+	init_wait_func(&rw.wait, receiver_wake_function);
+	prepare_to_wait_exclusive(sk_sleep(sk), &rw.wait, TASK_INTERRUPTIBLE);
 
 	/* Socket errors? */
 	error = sock_error(sk);
@@ -122,7 +136,7 @@ int __skb_wait_for_more_packets(struct sock *sk, struct sk_buff_head *queue,
 	error = 0;
 	*timeo_p = schedule_timeout(*timeo_p);
 out:
-	finish_wait(sk_sleep(sk), &wait);
+	finish_wait(sk_sleep(sk), &rw.wait);
 	return error;
 interrupted:
 	error = sock_intr_errno(*timeo_p);
