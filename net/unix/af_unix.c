@@ -2539,7 +2539,7 @@ int __unix_dgram_recvmsg(struct sock *sk, struct msghdr *msg, size_t size,
 			break;
 	} while (timeo &&
 		 !__skb_wait_for_more_packets(sk, &sk->sk_receive_queue,
-					      &err, &timeo, last));
+					      flags, &err, &timeo, last));
 
 	if (!skb) { /* implies iolock unlocked */
 		/* Signal EOF on disconnected non-blocking SEQPACKET socket. */

@@ -74,7 +74,8 @@ static void sctp_wfree(struct sk_buff *skb);
 static int sctp_wait_for_sndbuf(struct sctp_association *asoc,
 				struct sctp_transport *transport,
 				long *timeo_p, size_t msg_len);
-static int sctp_wait_for_packet(struct sock *sk, int *err, long *timeo_p);
+static int sctp_wait_for_packet(struct sock *sk, int flags, int *err,
+				long *timeo_p);
 static int sctp_wait_for_connect(struct sctp_association *,
 				 struct sctp_transport *, long *timeo_p);
 static int sctp_wait_for_accept(struct sock *sk, long timeo);
@@ -9093,12 +9094,18 @@ static int sctp_receiver_wake_function(wait_queue_entry_t *wait,
  * Note: This function is the same function as in core/datagram.c
  * with a few modifications to make lksctp work.
  */
-static int sctp_wait_for_packet(struct sock *sk, int *err, long *timeo_p)
+static int sctp_wait_for_packet(struct sock *sk, int flags, int *err,
+				long *timeo_p)
 {
 	int error;
 	DEFINE_WAIT_FUNC(wait, sctp_receiver_wake_function);
 
-	prepare_to_wait_exclusive(sk_sleep(sk), &wait, TASK_INTERRUPTIBLE);
+	/* Peeking leaves the packet there, so others have to be woken as well */
+	if (flags & MSG_PEEK)
+		prepare_to_wait(sk_sleep(sk), &wait, TASK_INTERRUPTIBLE);
+	else
+		prepare_to_wait_exclusive(sk_sleep(sk), &wait,
+					  TASK_INTERRUPTIBLE);
 
 	/* Socket errors? */
 	error = sock_error(sk);
@@ -9202,7 +9209,7 @@ struct sk_buff *sctp_skb_recv_datagram(struct sock *sk, int flags, int *err)
 		error = -EAGAIN;
 		if (!timeo)
 			goto no_packet;
-	} while (sctp_wait_for_packet(sk, err, &timeo) == 0);
+	} while (sctp_wait_for_packet(sk, flags, err, &timeo) == 0);
 
 	return NULL;
 

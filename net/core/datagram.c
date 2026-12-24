@@ -100,14 +100,19 @@ static int receiver_wake_function(wait_queue_entry_t *wait, unsigned int mode, i
  * Wait for the last received packet to be different from skb
  */
 int __skb_wait_for_more_packets(struct sock *sk, struct sk_buff_head *queue,
-				int *err, long *timeo_p,
+				unsigned int flags, int *err, long *timeo_p,
 				const struct sk_buff *skb)
 {
 	struct receiver_wait rw = { .sk = sk };
 	int error;
 
 	init_wait_func(&rw.wait, receiver_wake_function);
-	prepare_to_wait_exclusive(sk_sleep(sk), &rw.wait, TASK_INTERRUPTIBLE);
+	/* Peeking leaves the packet there, so others have to be woken as well */
+	if (flags & MSG_PEEK)
+		prepare_to_wait(sk_sleep(sk), &rw.wait, TASK_INTERRUPTIBLE);
+	else
+		prepare_to_wait_exclusive(sk_sleep(sk), &rw.wait,
+					  TASK_INTERRUPTIBLE);
 
 	/* Socket errors? */
 	error = sock_error(sk);
@@ -316,7 +321,7 @@ struct sk_buff *__skb_recv_datagram(struct sock *sk,
 		if (*err != -EAGAIN)
 			break;
 	} while (timeo &&
-		 !__skb_wait_for_more_packets(sk, sk_queue, err,
+		 !__skb_wait_for_more_packets(sk, sk_queue, flags, err,
 					      &timeo, last));
 
 	return NULL;
