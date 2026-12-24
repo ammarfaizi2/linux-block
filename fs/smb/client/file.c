@@ -3698,6 +3698,11 @@ cifs_strict_writev(struct kiocb *iocb, struct iov_iter *from)
 	 * these pages but not on the region from pos to ppos+len-1.
 	 */
 	if (iocb_is_dsync(iocb) || CIFS_CACHE_READ(cinode)) {
+		/* This waits for the server. */
+		if (iocb->ki_flags & IOCB_NOWAIT) {
+			written = -EAGAIN;
+			goto out;
+		}
 		kiocb_clone(&sync_iocb, iocb, iocb->ki_filp);
 		written = netfs_unbuffered_write_iter(&sync_iocb, from);
 		iocb->ki_pos = sync_iocb.ki_pos;
