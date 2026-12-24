@@ -411,6 +411,13 @@ static struct io_kiocb *__io_prep_linked_timeout(struct io_kiocb *req)
 	return req->link;
 }
 
+static inline struct io_kiocb *io_prep_linked_timeout(struct io_kiocb *req)
+{
+	if (likely(!(req->flags & REQ_F_ARM_LTIMEOUT)))
+		return NULL;
+	return __io_prep_linked_timeout(req);
+}
+
 static void io_prep_async_work(struct io_kiocb *req)
 {
 	const struct io_issue_def *def = &io_issue_defs[req->opcode];
@@ -486,6 +493,7 @@ void io_queue_iowq(struct io_kiocb *req)
 {
 	const struct io_issue_def *def = &io_issue_defs[req->opcode];
 	struct io_uring_task *tctx = req->tctx;
+	struct io_kiocb *link;
 
 	BUG_ON(!tctx);
 	lockdep_assert_held(&req->ctx->uring_lock);
@@ -517,6 +525,13 @@ void io_queue_iowq(struct io_kiocb *req)
 	if (def->splice_in)
 		io_splice_assign_in(req);
 
+	/*
+	 * The time that a request waits for a worker, or blocks in one, counts
+	 * for its linked timeout. Have the timer running from here on, rather
+	 * than once the issue has returned.
+	 */
+	link = io_prep_linked_timeout(req);
+
 	/* init ->work of the whole link before punting */
 	io_prep_async_link(req);
 	if (req->opcode == IORING_OP_SPLICE)
@@ -534,6 +549,8 @@ void io_queue_iowq(struct io_kiocb *req)
 
 	trace_io_uring_queue_async_work(req, io_wq_is_hashed(&req->work));
 	io_wq_enqueue(tctx->io_wq, &req->work);
+	if (link)
+		io_queue_linked_timeout(link);
 	return;
 cancel:
 	io_req_task_queue_fail(req, -ECANCELED);
@@ -1831,6 +1848,7 @@ void io_wq_submit_work(struct io_wq_work *work)
 	const struct io_issue_def *def = &io_issue_defs[req->opcode];
 	unsigned int issue_flags = IO_URING_F_UNLOCKED | IO_URING_F_IOWQ;
 	io_req_flags_t multishot_flags = REQ_F_MULTISHOT|REQ_F_APOLL_MULTISHOT;
+	struct io_kiocb *link;
 	bool needs_poll = false;
 	int ret = 0, err = -ECANCELED;
 
@@ -1852,6 +1870,11 @@ fail:
 		atomic_or(IO_WQ_WORK_CANCEL, &work->flags);
 		goto fail;
 	}
+
+	/* the next request of a link gets here without io_queue_iowq() */
+	link = io_prep_linked_timeout(req);
+	if (link)
+		io_queue_linked_timeout(link);
 
 	/*
 	 * If DEFER_TASKRUN is set, it's only allowed to post CQEs from the
