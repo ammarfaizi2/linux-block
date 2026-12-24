@@ -446,6 +446,8 @@ static int tls_push_data(struct sock *sk,
 
 	if (unlikely(sk->sk_err))
 		return -sk->sk_err;
+	if (unlikely(sk->sk_shutdown & SEND_SHUTDOWN))
+		return sk_stream_error(sk, flags, -EPIPE);
 
 	flags |= MSG_SENDPAGE_DECRYPTED;
 	tls_push_record_flags = flags | MSG_MORE;
