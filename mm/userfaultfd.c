@@ -3353,8 +3353,8 @@ static inline struct userfaultfd_wait_queue *find_userfault_in(
 	uwq = NULL;
 	if (!waitqueue_active(wqh))
 		goto out;
-	/* walk in reverse to provide FIFO behavior to read userfaults */
-	wq = list_last_entry(&wqh->head, typeof(*wq), entry);
+	/* waiters are queued at the tail, so the first one is the oldest */
+	wq = list_first_entry(&wqh->head, typeof(*wq), entry);
 	uwq = container_of(wq, struct userfaultfd_wait_queue, wq);
 out:
 	return uwq;
