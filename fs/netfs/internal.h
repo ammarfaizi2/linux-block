@@ -126,6 +126,7 @@ void netfs_cancel_copy_to_cache(struct netfs_io_request *rreq, struct folio *fol
 void netfs_read_set_unlock_at(struct netfs_io_request *rreq);
 bool netfs_read_collection(struct netfs_io_request *rreq);
 void netfs_read_collection_worker(struct work_struct *work);
+void netfs_cancel_dirty_dio_work(void);
 void netfs_cancel_read(struct netfs_io_subrequest *subreq, int error);
 void netfs_cache_read_terminated(void *priv, ssize_t transferred_or_error);
 

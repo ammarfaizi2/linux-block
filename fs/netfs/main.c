@@ -217,6 +217,7 @@ static void __exit netfs_exit(void)
 {
 	fscache_exit();
 	remove_proc_subtree("fs/netfs", NULL);
+	netfs_cancel_dirty_dio_work();
 	destroy_workqueue(netfs_dio_write_wq);
 	mempool_exit(&netfs_subrequest_pool);
 	kmem_cache_destroy(netfs_subrequest_slab);

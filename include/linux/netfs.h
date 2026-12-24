@@ -15,6 +15,7 @@
 #define _LINUX_NETFS_H
 
 #include <linux/workqueue.h>
+#include <linux/llist.h>
 #include <linux/fs.h>
 #include <linux/pagemap.h>
 #include <linux/bvecq.h>
@@ -253,6 +254,7 @@ struct netfs_io_request {
 	void			*netfs_priv;	/* Private data for the netfs */
 	void			*netfs_priv2;	/* Private data for the netfs */
 	struct bio_vec		*direct_bv;	/* DIO buffer list (when handling iovec-iter) */
+	struct llist_node	dirty_node;	/* Link in the list of reads with folios to dirty */
 	uoff_t			submitted;	/* Amount submitted for I/O so far */
 	uoff_t			len;		/* Length of the request */
 	size_t			transferred;	/* Amount to be indicated as transferred */
@@ -268,6 +270,7 @@ struct netfs_io_request {
 	const struct folio	*no_unlock_folio; /* Don't unlock this folio after read */
 	gfp_t			gfp;		/* GFP flags to use */
 	unsigned int		direct_bv_count; /* Number of elements in direct_bv[] */
+	unsigned int		direct_bv_dirtied; /* Elements marked dirty after a read */
 	unsigned int		debug_id;
 	unsigned int		rsize;		/* Maximum read size (0 for none) */
 	unsigned int		wsize;		/* Maximum write size (0 for none) */

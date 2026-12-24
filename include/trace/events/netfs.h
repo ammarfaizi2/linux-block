@@ -151,9 +151,11 @@
 	E_(netfs_fail_write,			"write")
 
 #define netfs_rreq_ref_traces					\
+	EM(netfs_rreq_trace_get_dirty_dio,	"GET DIRTY  ")	\
 	EM(netfs_rreq_trace_get_for_outstanding,"GET OUTSTND")	\
 	EM(netfs_rreq_trace_get_subreq,		"GET SUBREQ ")	\
 	EM(netfs_rreq_trace_put_complete,	"PUT COMPLT ")	\
+	EM(netfs_rreq_trace_put_dirty_dio,	"PUT DIRTY  ")	\
 	EM(netfs_rreq_trace_put_discard,	"PUT DISCARD")	\
 	EM(netfs_rreq_trace_put_failed,		"PUT FAILED ")	\
 	EM(netfs_rreq_trace_put_no_submit,	"PUT NO-SUBM")	\

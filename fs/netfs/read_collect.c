@@ -414,23 +414,41 @@ need_retry:
 }
 
 /*
- * Do page flushing and suchlike after DIO.
+ * Mark the buffer of a direct read dirty, as far as nobody else has the folios
+ * locked.  Return false if that isn't all of it yet.
  */
-static void netfs_rreq_assess_dio(struct netfs_io_request *rreq)
+static bool netfs_dirty_dio_buffer(struct netfs_io_request *rreq, bool wait)
 {
+	struct folio *folio, *dirtied = NULL;
 	unsigned int i;
 
-	if (rreq->origin == NETFS_UNBUFFERED_READ ||
-	    rreq->origin == NETFS_DIO_READ) {
-		for (i = 0; i < rreq->direct_bv_count; i++) {
-			flush_dcache_page(rreq->direct_bv[i].bv_page);
-			// TODO: cifs marks pages in the destination buffer
-			// dirty under some circumstances after a read.  Do we
-			// need to do that too?
-			set_page_dirty(rreq->direct_bv[i].bv_page);
-		}
-	}
+	for (i = rreq->direct_bv_dirtied; i < rreq->direct_bv_count; i++) {
+		struct page *page = rreq->direct_bv[i].bv_page;
 
+		flush_dcache_page(page);
+		/* All data is there, so once is enough for a large folio. */
+		folio = page_folio(page);
+		if (folio == dirtied)
+			continue;
+		// TODO: cifs marks pages in the destination buffer
+		// dirty under some circumstances after a read.  Do we
+		// need to do that too?
+		if (wait) {
+			folio_lock(folio);
+		} else if (!folio_trylock(folio)) {
+			rreq->direct_bv_dirtied = i;
+			return false;
+		}
+		folio_mark_dirty(folio);
+		folio_unlock(folio);
+		dirtied = folio;
+	}
+	rreq->direct_bv_dirtied = i;
+	return true;
+}
+
+static void netfs_rreq_complete_dio(struct netfs_io_request *rreq)
+{
 	if (rreq->iocb) {
 		/* The issuer may retry a failed read from ->ki_pos. */
 		if (!rreq->error)
@@ -446,6 +464,60 @@ static void netfs_rreq_assess_dio(struct netfs_io_request *rreq)
 	if (rreq->origin == NETFS_UNBUFFERED_READ ||
 	    rreq->origin == NETFS_DIO_READ)
 		inode_dio_end(rreq->inode);
+}
+
+/*
+ * Asynchronous reads that are done, but went to folios that somebody else had
+ * locked.  A work item can't wait for the lock: the owner may wait for I/O that
+ * needs a work item itself, or for another direct read, for example if the
+ * folio belongs to a file system on top of this one.  So try again later, and
+ * let no read hold up the others.
+ */
+static LLIST_HEAD(netfs_dirty_dio_list);
+
+static void netfs_dirty_dio_worker(struct work_struct *work)
+{
+	struct llist_node *list = llist_del_all(&netfs_dirty_dio_list);
+	struct netfs_io_request *rreq, *next;
+	bool again = false;
+
+	llist_for_each_entry_safe(rreq, next, list, dirty_node) {
+		if (!netfs_dirty_dio_buffer(rreq, false)) {
+			llist_add(&rreq->dirty_node, &netfs_dirty_dio_list);
+			again = true;
+			continue;
+		}
+		netfs_rreq_complete_dio(rreq);
+		netfs_put_request(rreq, netfs_rreq_trace_put_dirty_dio);
+		cond_resched();
+	}
+	if (again)
+		queue_delayed_work(system_dfl_wq, to_delayed_work(work), 1);
+}
+
+static DECLARE_DELAYED_WORK(netfs_dirty_dio_work, netfs_dirty_dio_worker);
+
+void netfs_cancel_dirty_dio_work(void)
+{
+	cancel_delayed_work_sync(&netfs_dirty_dio_work);
+}
+
+/*
+ * Do page flushing and suchlike after DIO.
+ */
+static void netfs_rreq_assess_dio(struct netfs_io_request *rreq)
+{
+	bool wait = !test_bit(NETFS_RREQ_OFFLOAD_COLLECTION, &rreq->flags);
+
+	if ((rreq->origin == NETFS_UNBUFFERED_READ ||
+	     rreq->origin == NETFS_DIO_READ) &&
+	    !netfs_dirty_dio_buffer(rreq, wait)) {
+		netfs_get_request(rreq, netfs_rreq_trace_get_dirty_dio);
+		if (llist_add(&rreq->dirty_node, &netfs_dirty_dio_list))
+			queue_delayed_work(system_dfl_wq, &netfs_dirty_dio_work, 1);
+		return;
+	}
+	netfs_rreq_complete_dio(rreq);
 }
 
 /*
