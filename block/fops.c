@@ -140,10 +140,80 @@ struct blkdev_dio {
 	size_t			size;
 	atomic_t		ref;
 	unsigned int		flags;
+	struct work_struct	work;
 	struct bio		bio ____cacheline_aligned_in_smp;
 };
 
 static struct bio_set blkdev_dio_pool;
+static struct workqueue_struct *blkdev_dio_wq;
+
+/*
+ * A buffered read, readahead or a page fault may have brought a page back
+ * into the page cache after blkdev_direct_write() has invalidated the range,
+ * and read it before the write reached the device. Such a page has to go
+ * before the caller is told that the write is done.
+ *
+ * It is enough to look now, when the device is done with the write: a page is
+ * added to the page cache before its read is issued, so a page that isn't
+ * there yet is read after the write.
+ */
+static inline bool blkdev_dio_need_invalidate(struct blkdev_dio *dio)
+{
+	struct kiocb *iocb = dio->iocb;
+	struct address_space *mapping;
+
+	if (!op_is_write(bio_op(&dio->bio)) || dio->bio.bi_status)
+		return false;
+
+	/*
+	 * Drivers that copy the data themselves may complete the bio right
+	 * after that: the copy has to be visible before we look for pages.
+	 */
+	smp_mb();
+	mapping = iocb->ki_filp->f_mapping;
+	return mapping->nrpages &&
+	       filemap_range_has_page(mapping, iocb->ki_pos,
+				      iocb->ki_pos + dio->size - 1);
+}
+
+static void blkdev_dio_complete(struct blkdev_dio *dio)
+{
+	struct kiocb *iocb = dio->iocb;
+	ssize_t ret;
+
+	if (likely(!dio->bio.bi_status)) {
+		ret = dio->size;
+		iocb->ki_pos += ret;
+	} else {
+		ret = blk_status_to_errno(dio->bio.bi_status);
+	}
+
+	iocb->ki_complete(iocb, ret);
+}
+
+static void blkdev_dio_invalidate_work(struct work_struct *work)
+{
+	struct blkdev_dio *dio = container_of(work, struct blkdev_dio, work);
+
+	kiocb_invalidate_post_direct_write(dio->iocb, dio->size);
+	blkdev_dio_complete(dio);
+	bio_put(&dio->bio);
+}
+
+/*
+ * The invalidation sleeps, so it can't be done from ->bi_end_io().
+ *
+ * bio_complete_in_task() doesn't fit: it completes the bios of a CPU one after
+ * the other, and the invalidation may wait for the writeback of a page whose
+ * bio is behind this one in that list.
+ *
+ * The work item completes the kiocb and drops a reference on dio->bio.
+ */
+static void blkdev_dio_queue_invalidate(struct blkdev_dio *dio)
+{
+	INIT_WORK(&dio->work, blkdev_dio_invalidate_work);
+	queue_work(blkdev_dio_wq, &dio->work);
+}
 
 static void blkdev_bio_end_io(struct bio *bio)
 {
@@ -159,20 +229,14 @@ static void blkdev_bio_end_io(struct bio *bio)
 
 	if (atomic_dec_and_test(&dio->ref)) {
 		if (!is_sync) {
-			struct kiocb *iocb = dio->iocb;
-			ssize_t ret;
+			WRITE_ONCE(dio->iocb->private, NULL);
 
-			WRITE_ONCE(iocb->private, NULL);
-
-			if (likely(!dio->bio.bi_status)) {
-				ret = dio->size;
-				iocb->ki_pos += ret;
+			if (blkdev_dio_need_invalidate(dio)) {
+				blkdev_dio_queue_invalidate(dio);
 			} else {
-				ret = blk_status_to_errno(dio->bio.bi_status);
+				blkdev_dio_complete(dio);
+				bio_put(&dio->bio);
 			}
-
-			dio->iocb->ki_complete(iocb, ret);
-			bio_put(&dio->bio);
 		} else {
 			struct task_struct *waiter = dio->waiter;
 
@@ -311,19 +375,16 @@ fail:
 static void blkdev_bio_end_io_async(struct bio *bio)
 {
 	struct blkdev_dio *dio = container_of(bio, struct blkdev_dio, bio);
-	struct kiocb *iocb = dio->iocb;
-	ssize_t ret;
 
-	WRITE_ONCE(iocb->private, NULL);
+	WRITE_ONCE(dio->iocb->private, NULL);
 
-	if (likely(!bio->bi_status)) {
-		ret = dio->size;
-		iocb->ki_pos += ret;
-	} else {
-		ret = blk_status_to_errno(bio->bi_status);
+	if (blkdev_dio_need_invalidate(dio)) {
+		bio_release_pages(bio, false);
+		blkdev_dio_queue_invalidate(dio);
+		return;
 	}
 
-	iocb->ki_complete(iocb, ret);
+	blkdev_dio_complete(dio);
 
 	if (dio->flags & DIO_SHOULD_DIRTY) {
 		bio_check_pages_dirty(bio);
@@ -1046,6 +1107,11 @@ const struct file_operations def_blk_fops = {
 
 static __init int blkdev_init(void)
 {
+	blkdev_dio_wq = alloc_workqueue("blkdev_dio",
+					WQ_MEM_RECLAIM | WQ_PERCPU, 0);
+	if (!blkdev_dio_wq)
+		panic("Failed to create blkdev_dio\n");
+
 	return bioset_init(&blkdev_dio_pool, 4,
 				offsetof(struct blkdev_dio, bio),
 				BIOSET_NEED_BVECS|BIOSET_PERCPU_CACHE);
