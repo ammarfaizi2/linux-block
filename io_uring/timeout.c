@@ -514,6 +514,9 @@ static void io_req_task_link_timeout(struct io_tw_req tw_req, io_tw_token_t tw)
 			/* a number of requests for futex and waitid */
 			if (ret > 0)
 				ret = 0;
+			/* it isn't gone, io-wq was told to stop it */
+			if (ret == -ENOENT && cd.running)
+				ret = -EALREADY;
 		} else {
 			ret = -ECANCELED;
 		}
