@@ -159,9 +159,12 @@ static inline int scm_replace_pid(struct scm_cookie *scm, struct pid *pid)
 	if (unlikely(err))
 		return err;
 
-	/* A sender naming its own thread-group sends from the current thread. */
+	/*
+	 * A sender naming its own thread-group sends from the current thread,
+	 * or from the one that an io-wq worker does it for.
+	 */
 	if (pid == task_tgid(current))
-		thread_pid = task_pid(current);
+		thread_pid = task_pid(io_uring_submitter());
 	else
 		thread_pid = pid;
 

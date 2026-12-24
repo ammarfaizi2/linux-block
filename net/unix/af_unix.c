@@ -87,6 +87,7 @@
 #include <linux/fs.h>
 #include <linux/fs_struct.h>
 #include <linux/init.h>
+#include <linux/io_uring.h>
 #include <linux/kernel.h>
 #include <linux/mount.h>
 #include <linux/namei.h>
@@ -770,7 +771,8 @@ static inline int prepare_peercred(struct unix_peercred *peercred)
 {
 	int err;
 
-	get_task_pids(peercred->peer_pid, current);
+	/* the thread that asked for it, not the io-wq worker that does it */
+	get_task_pids(peercred->peer_pid, io_uring_submitter());
 	err = pidfs_register_pids(peercred->peer_pid);
 	if (unlikely(err)) {
 		put_pids(peercred->peer_pid);
@@ -2062,7 +2064,8 @@ static int unix_maybe_add_creds(struct sk_buff *skb, const struct sock *sk,
 	    !other->sk_socket) {
 		int err;
 
-		get_task_pids(UNIXCB(skb).pid, current);
+		/* the sending thread, not the io-wq worker that sends for it */
+		get_task_pids(UNIXCB(skb).pid, io_uring_submitter());
 		err = pidfs_register_pids(UNIXCB(skb).pid);
 		if (unlikely(err)) {
 			put_pids(UNIXCB(skb).pid);
